@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
@@ -7,8 +8,8 @@ import os.lock
 
 /// 线程安全低延迟环形缓冲区（音频回调零内存分配）
 /// 常驻收音模式下，设备重连或 BLE 突发包可能一次性送来多帧历史音频；
-/// 通过设置紧致的高水位上限（120ms），一旦积压超过阈值立刻丢弃最旧样本回落到 60ms，
-/// 彻底避免缓冲区长期滞后 1~2 秒导致语音输入「吞掉最后一句」。
+/// 通过设置紧致的高水位上限（250ms），一旦积压超过阈值立刻裁回 100ms，
+/// 既给 BLE 抖动留足缓冲，又防止缓冲区长期滞后 1~2 秒导致尾音被吞。
 final class AudioRingBuffer {
     private var lock = os_unfair_lock()
     private var storage: [Float]
@@ -22,7 +23,6 @@ final class AudioRingBuffer {
     private var trimmedSamplesTotal: Int = 0
 
     /// 48kHz 单声道：capacity=300ms (14400)，超过 250ms (12000) 自动裁回 100ms (4800)
-    /// 既给 BLE 抖动留足缓冲（不卡顿丢字），又防止重连突发包或长时间时钟漂移把延迟堆到 1~2 秒。
     init(capacity: Int = 14_400, highWaterMark: Int = 12_000, trimTarget: Int = 4_800) {
         self.capacity = capacity
         self.highWaterMark = min(highWaterMark, capacity)
@@ -67,7 +67,6 @@ final class AudioRingBuffer {
             writeIndex = (writeIndex + 1) % capacity
             count += 1
         }
-        // 超过高水位（120ms）立刻跳到最新前沿（保留 60ms 抗抖动），防止突发包/时钟漂移导致持续滞后
         if count > highWaterMark {
             let drop = count - trimTarget
             readIndex = (readIndex + drop) % capacity
@@ -78,39 +77,63 @@ final class AudioRingBuffer {
         return rawPeak
     }
 
-    func pop(into dest: UnsafeMutablePointer<Float>, frameCount: Int) {
+    /// 弹出单声道样本并镜像写入立体声所有输出声道（零内存分配）
+    func pop(into audioBufferList: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+        let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+        guard !abl.isEmpty else { return }
+
         os_unfair_lock_lock(&lock)
         let available = min(frameCount, count)
-        for i in 0..<available {
-            dest[i] = storage[readIndex]
-            readIndex = (readIndex + 1) % capacity
-        }
-        count -= available
-        pulledNonZeroSamples += available
-        os_unfair_lock_unlock(&lock)
-        if available < frameCount {
-            for i in available..<frameCount {
-                dest[i] = 0
+        if let firstData = abl[0].mData?.assumingMemoryBound(to: Float.self) {
+            for i in 0..<available {
+                firstData[i] = storage[readIndex]
+                readIndex = (readIndex + 1) % capacity
             }
+            count -= available
+            pulledNonZeroSamples += available
+            os_unfair_lock_unlock(&lock)
+
+            if available < frameCount {
+                for i in available..<frameCount {
+                    firstData[i] = 0
+                }
+            }
+            // 将左声道复制到右声道（以及其余声道），确保 BlackHole 2ch 双声道一致
+            for ch in 1..<abl.count {
+                if let chData = abl[ch].mData?.assumingMemoryBound(to: Float.self) {
+                    memcpy(chData, firstData, frameCount * MemoryLayout<Float>.size)
+                }
+            }
+        } else {
+            os_unfair_lock_unlock(&lock)
         }
     }
 }
 
-/// 将录音豆解码后的 48kHz 单声道 Float32 PCM 实时路由到 BlackHole 2ch 输出端，
-/// 自动监听系统音频路由变化（AVAudioEngineConfigurationChange）并重建引擎，确保永不静默断流。
+/// 直接使用 CoreAudio HALOutput AudioUnit（而非 AVAudioEngine / DefaultOutput）
+/// 将音频硬绑定到 BlackHole 2ch：系统切换默认扬声器、插拔显示器或耳机时，
+/// 物理上绝不可能误切到 MacBook 扬声器导致外放啸叫回环。
 final class AudioBridge {
     let targetName: String
-    private var engine = AVAudioEngine()
     private let ring = AudioRingBuffer()
-    private var sourceNode: AVAudioSourceNode?
-    private var configObserver: NSObjectProtocol?
+    private var audioUnit: AudioComponentInstance?
     private var currentDeviceID: AudioDeviceID?
-    private var ignoreConfigChangeUntil: Date = .distantPast
-    private var pendingRecoverWork: DispatchWorkItem?
     private(set) var deviceName: String?
+    private var runningFlag = false
 
     var isRunning: Bool {
-        engine.isRunning
+        guard runningFlag, let au = audioUnit else { return false }
+        var isRun: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let err = AudioUnitGetProperty(
+            au,
+            kAudioOutputUnitProperty_IsRunning,
+            kAudioUnitScope_Global,
+            0,
+            &isRun,
+            &size
+        )
+        return err == noErr && isRun != 0 && isPinnedToTargetDevice()
     }
 
     init(targetName: String = "BlackHole 2ch") {
@@ -118,9 +141,7 @@ final class AudioBridge {
     }
 
     deinit {
-        if let obs = configObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
+        stop()
     }
 
     static func findOutputDevice(named target: String) -> (id: AudioDeviceID, name: String)? {
@@ -177,9 +198,33 @@ final class AudioBridge {
         return list.reduce(0) { $0 + Int($1.mNumberChannels) } > 0
     }
 
-    /// 防止系统或输入法的 audio ducking 把 BlackHole 2ch 输出静音/压低
+    /// 校验当前 AudioUnit 绑定的输出设备依然是目标虚拟声卡（绝对不是物理扬声器）
+    private func isPinnedToTargetDevice() -> Bool {
+        guard let au = audioUnit else { return false }
+        var actualID: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let err = AudioUnitGetProperty(
+            au,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &actualID,
+            &size
+        )
+        guard err == noErr,
+              let name = Self.devicePropertyName(actualID),
+              name.localizedCaseInsensitiveContains(targetName) else {
+            return false
+        }
+        return true
+    }
+
+    /// 确保 BlackHole 2ch 输出端没有被静音或压低（仅操作 BlackHole，不碰任何物理扬声器）
     func ensureDeviceUnmutedAndFullVolume() {
-        guard let devID = currentDeviceID ?? Self.findOutputDevice(named: targetName)?.id else { return }
+        guard let devID = currentDeviceID,
+              let name = Self.devicePropertyName(devID),
+              name.localizedCaseInsensitiveContains(targetName) else { return }
+
         var mute: UInt32 = 0
         var mAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyMute,
@@ -198,11 +243,11 @@ final class AudioBridge {
     }
 
     func ensureRunning() throws {
-        if engine.isRunning {
+        if isRunning {
             ensureDeviceUnmutedAndFullVolume()
             return
         }
-        Log.write("检测到音频引擎未运行，正在重建并启动 → \(targetName)")
+        Log.write("检测到 HAL 音频桥接未运行或设备偏移，正在重新绑定 → \(targetName)")
         try rebuildAndStart()
     }
 
@@ -211,117 +256,131 @@ final class AudioBridge {
     }
 
     private func rebuildAndStart() throws {
-        if let obs = configObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configObserver = nil
-        }
-        pendingRecoverWork?.cancel()
-        pendingRecoverWork = nil
-        engine.stop()
-        if let src = sourceNode {
-            engine.detach(src)
-            sourceNode = nil
-        }
+        stopInternal(logStop: false)
 
         guard let found = Self.findOutputDevice(named: targetName) else {
             throw NSError(domain: "BeanMic.AudioBridge", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "未找到虚拟声卡 \(targetName)"])
         }
 
-        // 重建全新 AVAudioEngine，避免系统音频配置变更后残留旧设备绑定状态
-        let newEngine = AVAudioEngine()
-        let outputNode = newEngine.outputNode
-        guard let audioUnit = outputNode.audioUnit else {
-            throw NSError(domain: "BeanMic.AudioBridge", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "无法获取音频输出单元"])
-        }
-        var devID = found.id
-        let err = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &devID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
+        var desc = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
         )
-        guard err == noErr else {
+        guard let comp = AudioComponentFindNext(nil, &desc) else {
+            throw NSError(domain: "BeanMic.AudioBridge", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "系统未找到 HALOutput AudioComponent"])
+        }
+
+        var auOpt: AudioComponentInstance?
+        var err = AudioComponentInstanceNew(comp, &auOpt)
+        guard err == noErr, let au = auOpt else {
             throw NSError(domain: "BeanMic.AudioBridge", code: Int(err),
-                          userInfo: [NSLocalizedDescriptionKey: "绑定 \(found.name) 失败 (OSStatus \(err))"])
+                          userInfo: [NSLocalizedDescriptionKey: "创建 HALOutput 失败 (OSStatus \(err))"])
         }
 
-        let mono48k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
-        let ringRef = ring
-        let src = AVAudioSourceNode(format: mono48k) { _, _, frameCount, audioBufferList -> OSStatus in
-            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            if let first = abl.first, let mData = first.mData {
-                let ptr = mData.assumingMemoryBound(to: Float.self)
-                ringRef.pop(into: ptr, frameCount: Int(frameCount))
-            }
-            return noErr
+        func fail(_ step: String, _ status: OSStatus) -> NSError {
+            AudioComponentInstanceDispose(au)
+            return NSError(domain: "BeanMic.AudioBridge", code: Int(status),
+                           userInfo: [NSLocalizedDescriptionKey: "\(step) 失败 (OSStatus \(status))"])
         }
 
-        newEngine.attach(src)
-        newEngine.connect(src, to: newEngine.mainMixerNode, format: mono48k)
-        newEngine.connect(newEngine.mainMixerNode, to: outputNode, format: nil)
-        newEngine.prepare()
-        try newEngine.start()
+        // 只开启输出（bus 0），关闭输入（bus 1）
+        var enableOut: UInt32 = 1
+        err = AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                                   &enableOut, UInt32(MemoryLayout<UInt32>.size))
+        guard err == noErr else { throw fail("EnableIO(output)", err) }
 
-        engine = newEngine
-        sourceNode = src
-        currentDeviceID = found.id
-        deviceName = found.name
-        // 绑定 CurrentDevice 后系统会在 ~80ms 后异步补发一次 ConfigurationChange，
-        // 忽略启动后 1.5 秒内的自触发回声，避免无限重建循环。
-        ignoreConfigChangeUntil = Date().addingTimeInterval(1.5)
+        var enableIn: UInt32 = 0
+        err = AudioUnitSetProperty(au, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1,
+                                   &enableIn, UInt32(MemoryLayout<UInt32>.size))
+        guard err == noErr else { throw fail("EnableIO(input)", err) }
+
+        // 硬绑定到 BlackHole 2ch（HALOutput 绝不会跟随系统默认输出切到扬声器）
+        var devID = found.id
+        err = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                   &devID, UInt32(MemoryLayout<AudioDeviceID>.size))
+        guard err == noErr else { throw fail("绑定 \(found.name)", err) }
+
+        // 二次校验：确认实际绑定的就是 BlackHole 2ch
+        var verifyID: AudioDeviceID = 0
+        var verifySize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        err = AudioUnitGetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                   &verifyID, &verifySize)
+        guard err == noErr,
+              let verifyName = Self.devicePropertyName(verifyID),
+              verifyName.localizedCaseInsensitiveContains(targetName) else {
+            throw fail("校验目标设备为 \(targetName)", err)
+        }
+
+        // 输入给 HALOutput 的渲染格式：48kHz 2ch Float32 非交错
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        err = AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                   &asbd, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        guard err == noErr else { throw fail("设置 48kHz 音频格式", err) }
+
+        // 注册零分配实时渲染回调
+        let ringPtr = Unmanaged.passUnretained(ring).toOpaque()
+        var cb = AURenderCallbackStruct(
+            inputProc: { inRefCon, _, _, _, inNumberFrames, ioData -> OSStatus in
+                guard let ioData else { return noErr }
+                let ringBuf = Unmanaged<AudioRingBuffer>.fromOpaque(inRefCon).takeUnretainedValue()
+                ringBuf.pop(into: ioData, frameCount: Int(inNumberFrames))
+                return noErr
+            },
+            inputProcRefCon: ringPtr
+        )
+        err = AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                   &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+        guard err == noErr else { throw fail("设置音频渲染回调", err) }
+
+        err = AudioUnitInitialize(au)
+        guard err == noErr else { throw fail("初始化 HALOutput", err) }
+
+        err = AudioOutputUnitStart(au)
+        guard err == noErr else {
+            AudioUnitUninitialize(au)
+            throw fail("启动 HALOutput", err)
+        }
+
+        audioUnit = au
+        currentDeviceID = verifyID
+        deviceName = verifyName
+        runningFlag = true
         ensureDeviceUnmutedAndFullVolume()
 
-        // 监听真实系统音频配置变更（如切默认设备、插拔外设）：防抖并优先原引擎轻量重启，不盲目重建
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: newEngine,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            if Date() < self.ignoreConfigChangeUntil { return }
-            self.pendingRecoverWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                if self.engine.isRunning { return }
-                Log.write("系统音频配置变更导致引擎暂停，尝试轻量恢复…")
-                do {
-                    try self.engine.start()
-                    self.ensureDeviceUnmutedAndFullVolume()
-                    Log.write("音频桥接已轻量恢复 (isRunning=\(self.engine.isRunning))")
-                } catch {
-                    Log.write("轻量恢复失败（\(error.localizedDescription)），执行重建…")
-                    do {
-                        try self.rebuildAndStart()
-                    } catch {
-                        Log.write("音频桥接重建失败：\(error.localizedDescription)")
-                    }
-                }
-            }
-            self.pendingRecoverWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
-        }
-
-        Log.write("音频桥接已启动 → \(found.name) (deviceID=\(found.id), isRunning=\(newEngine.isRunning))")
+        Log.write("HAL 音频桥接已硬绑定 → \(verifyName) (deviceID=\(verifyID), isRunning=\(isRunning))")
     }
 
     func stop() {
-        if let obs = configObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configObserver = nil
+        stopInternal(logStop: true)
+    }
+
+    private func stopInternal(logStop: Bool) {
+        if let au = audioUnit {
+            AudioOutputUnitStop(au)
+            AudioUnitUninitialize(au)
+            AudioComponentInstanceDispose(au)
+            audioUnit = nil
         }
-        pendingRecoverWork?.cancel()
-        pendingRecoverWork = nil
-        engine.stop()
-        if let src = sourceNode {
-            engine.detach(src)
-            sourceNode = nil
-        }
+        runningFlag = false
         ring.clear()
-        Log.write("音频桥接已停止")
+        if logStop {
+            Log.write("HAL 音频桥接已停止")
+        }
     }
 
     func clearBuffer() {
