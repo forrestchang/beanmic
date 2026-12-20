@@ -8,17 +8,20 @@ import ServiceManagement
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let controller = BeanController()
+    private let updateChecker = UpdateChecker()
     private var permTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        Log.write("=== BeanMic 启动 ===")
+        Log.write("=== BeanMic 启动（版本：\(updateChecker.currentVersionDisplay)）===")
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         controller.onChange = { [weak self] in self?.refreshUI() }
+        updateChecker.onChange = { [weak self] in self?.refreshUI() }
 
         refreshUI()
         controller.start()
+        updateChecker.startLaunchCheck()
 
         if controller.shortcutMode != .none && !HotkeyManager.isAccessibilityTrusted {
             startPermissionPolling()
@@ -41,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateChecker.cancel()
         controller.stop()
         Log.write("=== BeanMic 退出 ===")
     }
@@ -186,6 +190,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        let updatePresentation = updateChecker.menuPresentation
+        let versionItem = NSMenuItem(title: updatePresentation.versionTitle, action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
+
+        if let downloadTitle = updatePresentation.downloadTitle, let downloadURL = updatePresentation.downloadURL {
+            let downloadItem = NSMenuItem(title: downloadTitle, action: #selector(openUpdateDownload(_:)), keyEquivalent: "")
+            downloadItem.target = self
+            downloadItem.representedObject = downloadURL
+            menu.addItem(downloadItem)
+        }
+
+        let checkUpdateItem = NSMenuItem(
+            title: updatePresentation.checkTitle,
+            action: updatePresentation.checkEnabled ? #selector(checkForUpdates) : nil,
+            keyEquivalent: ""
+        )
+        checkUpdateItem.target = self
+        checkUpdateItem.isEnabled = updatePresentation.checkEnabled
+        checkUpdateItem.toolTip = updatePresentation.checkTooltip
+        menu.addItem(checkUpdateItem)
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(title: "退出 BeanMic", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -246,6 +274,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openLog() {
         NSWorkspace.shared.open(Log.fileURL)
+    }
+
+    @objc private func checkForUpdates() {
+        updateChecker.checkForUpdates()
+    }
+
+    @objc private func openUpdateDownload(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        NSWorkspace.shared.open(url)
     }
 
     @objc private func quitApp() {
