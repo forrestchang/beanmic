@@ -5,7 +5,10 @@ import CoreAudio
 import Foundation
 import os.lock
 
-/// 线程安全定长环形缓冲区（音频回调零内存分配）
+/// 线程安全低延迟环形缓冲区（音频回调零内存分配）
+/// 常驻收音模式下，设备重连或 BLE 突发包可能一次性送来多帧历史音频；
+/// 通过设置紧致的高水位上限（120ms），一旦积压超过阈值立刻丢弃最旧样本回落到 60ms，
+/// 彻底避免缓冲区长期滞后 1~2 秒导致语音输入「吞掉最后一句」。
 final class AudioRingBuffer {
     private var lock = os_unfair_lock()
     private var storage: [Float]
@@ -13,10 +16,17 @@ final class AudioRingBuffer {
     private var writeIndex = 0
     private var count = 0
     private let capacity: Int
+    private let highWaterMark: Int
+    private let trimTarget: Int
     private var pulledNonZeroSamples: Int = 0
+    private var trimmedSamplesTotal: Int = 0
 
-    init(capacity: Int = 96_000) {
+    /// 48kHz 单声道：capacity=300ms (14400)，超过 250ms (12000) 自动裁回 100ms (4800)
+    /// 既给 BLE 抖动留足缓冲（不卡顿丢字），又防止重连突发包或长时间时钟漂移把延迟堆到 1~2 秒。
+    init(capacity: Int = 14_400, highWaterMark: Int = 12_000, trimTarget: Int = 4_800) {
         self.capacity = capacity
+        self.highWaterMark = min(highWaterMark, capacity)
+        self.trimTarget = min(trimTarget, self.highWaterMark)
         self.storage = [Float](repeating: 0, count: capacity)
     }
 
@@ -26,15 +36,19 @@ final class AudioRingBuffer {
         writeIndex = 0
         count = 0
         pulledNonZeroSamples = 0
+        trimmedSamplesTotal = 0
         os_unfair_lock_unlock(&lock)
     }
 
-    func consumePulledCount() -> Int {
+    func consumeStats() -> (pulled: Int, trimmed: Int, bufferedMs: Double) {
         os_unfair_lock_lock(&lock)
-        let n = pulledNonZeroSamples
+        let pulled = pulledNonZeroSamples
+        let trimmed = trimmedSamplesTotal
+        let ms = Double(count) / 48.0
         pulledNonZeroSamples = 0
+        trimmedSamplesTotal = 0
         os_unfair_lock_unlock(&lock)
-        return n
+        return (pulled, trimmed, ms)
     }
 
     func push(_ samples: UnsafeBufferPointer<Float>, gain: Float = 2.0) -> Float {
@@ -46,11 +60,19 @@ final class AudioRingBuffer {
             if count == capacity {
                 readIndex = (readIndex + 1) % capacity
                 count -= 1
+                trimmedSamplesTotal += 1
             }
             let boosted = max(-1.0, min(1.0, s * gain))
             storage[writeIndex] = boosted
             writeIndex = (writeIndex + 1) % capacity
             count += 1
+        }
+        // 超过高水位（120ms）立刻跳到最新前沿（保留 60ms 抗抖动），防止突发包/时钟漂移导致持续滞后
+        if count > highWaterMark {
+            let drop = count - trimTarget
+            readIndex = (readIndex + drop) % capacity
+            count = trimTarget
+            trimmedSamplesTotal += drop
         }
         os_unfair_lock_unlock(&lock)
         return rawPeak
@@ -79,7 +101,7 @@ final class AudioRingBuffer {
 final class AudioBridge {
     let targetName: String
     private var engine = AVAudioEngine()
-    private let ring = AudioRingBuffer(capacity: 96_000)
+    private let ring = AudioRingBuffer()
     private var sourceNode: AVAudioSourceNode?
     private var configObserver: NSObjectProtocol?
     private var currentDeviceID: AudioDeviceID?
@@ -286,7 +308,11 @@ final class AudioBridge {
     }
 
     func consumePulledCount() -> Int {
-        ring.consumePulledCount()
+        ring.consumeStats().pulled
+    }
+
+    func consumeStats() -> (pulled: Int, trimmed: Int, bufferedMs: Double) {
+        ring.consumeStats()
     }
 
     @discardableResult
