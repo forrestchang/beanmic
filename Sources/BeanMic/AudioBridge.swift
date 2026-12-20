@@ -105,6 +105,8 @@ final class AudioBridge {
     private var sourceNode: AVAudioSourceNode?
     private var configObserver: NSObjectProtocol?
     private var currentDeviceID: AudioDeviceID?
+    private var ignoreConfigChangeUntil: Date = .distantPast
+    private var pendingRecoverWork: DispatchWorkItem?
     private(set) var deviceName: String?
 
     var isRunning: Bool {
@@ -213,6 +215,8 @@ final class AudioBridge {
             NotificationCenter.default.removeObserver(obs)
             configObserver = nil
         }
+        pendingRecoverWork?.cancel()
+        pendingRecoverWork = nil
         engine.stop()
         if let src = sourceNode {
             engine.detach(src)
@@ -266,24 +270,39 @@ final class AudioBridge {
         sourceNode = src
         currentDeviceID = found.id
         deviceName = found.name
+        // 绑定 CurrentDevice 后系统会在 ~80ms 后异步补发一次 ConfigurationChange，
+        // 忽略启动后 1.5 秒内的自触发回声，避免无限重建循环。
+        ignoreConfigChangeUntil = Date().addingTimeInterval(1.5)
         ensureDeviceUnmutedAndFullVolume()
 
-        // 监听系统音频配置变更（例如用户切换默认输入/输出、插拔外设、合盖），自动拉回运行态
+        // 监听真实系统音频配置变更（如切默认设备、插拔外设）：防抖并优先原引擎轻量重启，不盲目重建
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: newEngine,
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            Log.write("收到系统音频配置变更通知（AVAudioEngineConfigurationChange），准备重建桥接")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            if Date() < self.ignoreConfigChangeUntil { return }
+            self.pendingRecoverWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
+                if self.engine.isRunning { return }
+                Log.write("系统音频配置变更导致引擎暂停，尝试轻量恢复…")
                 do {
-                    try self.rebuildAndStart()
+                    try self.engine.start()
+                    self.ensureDeviceUnmutedAndFullVolume()
+                    Log.write("音频桥接已轻量恢复 (isRunning=\(self.engine.isRunning))")
                 } catch {
-                    Log.write("音频配置变更后重建失败：\(error.localizedDescription)")
+                    Log.write("轻量恢复失败（\(error.localizedDescription)），执行重建…")
+                    do {
+                        try self.rebuildAndStart()
+                    } catch {
+                        Log.write("音频桥接重建失败：\(error.localizedDescription)")
+                    }
                 }
             }
+            self.pendingRecoverWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
 
         Log.write("音频桥接已启动 → \(found.name) (deviceID=\(found.id), isRunning=\(newEngine.isRunning))")
@@ -294,6 +313,8 @@ final class AudioBridge {
             NotificationCenter.default.removeObserver(obs)
             configObserver = nil
         }
+        pendingRecoverWork?.cancel()
+        pendingRecoverWork = nil
         engine.stop()
         if let src = sourceNode {
             engine.detach(src)
