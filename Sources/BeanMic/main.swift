@@ -75,6 +75,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 1. 连接与收音状态（简洁纯文本，无 emoji）
         let statusTitle: String
         switch (controller.connectionState, controller.streamPhase) {
+        case (_, .streaming) where controller.streamRefusedNote != nil:
+            statusTitle = "实时收音被设备拒绝（0 帧）"
         case (_, .streaming) where controller.streamStalled:
             statusTitle = "音频流中断，正在自动恢复…"
         case (_, .streaming):
@@ -110,6 +112,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let batEntry = NSMenuItem(title: parts.joined(separator: " · "), action: nil, keyEquivalent: "")
             batEntry.isEnabled = false
             menu.addItem(batEntry)
+        }
+
+        if let authLine = controller.authStatusSummary, controller.connectionState == .ready {
+            let authEntry = NSMenuItem(title: authLine, action: nil, keyEquivalent: "")
+            authEntry.isEnabled = false
+            menu.addItem(authEntry)
+        }
+
+        if let refusedLine = controller.streamRefusedNote {
+            let refusedEntry = NSMenuItem(title: refusedLine, action: nil, keyEquivalent: "")
+            refusedEntry.isEnabled = false
+            menu.addItem(refusedEntry)
         }
 
         if !controller.audioDeviceReady {

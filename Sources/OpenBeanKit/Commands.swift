@@ -18,8 +18,20 @@ public enum Cmd {
     /// 真机（固件 04.82）：暂停之后发 00，设备回 18/82，接着发 1A/0A（带文件 id），之后这个文件能删。
     public static func stopRecord() -> [UInt8] { Frame.encode(type: 0x18, id: 0x82, payload: [0x00]) }
 
-    /// 带结束时间的文件列表（1B/0E），每页最多 10 条。
-    public static func listFiles(page: Int) -> [UInt8] { Frame.encode(type: 0x1B, id: 0x0E, payload: u16le(page)) }
+    /// 文件列表，每页最多 10 条：`1B/0E`（含结束时间）；`withEndTime: false` 为 `1A/0E`（每条 8 字节，固件 03.6x 认证后用它）。
+    public static func listFiles(page: Int, withEndTime: Bool = true) -> [UInt8] {
+        Frame.encode(type: withEndTime ? 0x1B : 0x1A, id: 0x0E, payload: u16le(page))
+    }
+
+    /// 可选账号声明（0B/03）：`[len][email]`，仅在已有授权文件显式提供 email 时发送。
+    public static func accountEmail(_ email: String) -> [UInt8] {
+        Frame.encode(type: 0x0B, id: 0x03, payload: RecorderBinding.accountEmailPayload(email))
+    }
+
+    /// 已有绑定密钥连接认证（0B/8B）：`[len(ct)][ct][10][nonce]`。不含绑定/解绑命令。
+    public static func authenticate(payload: [UInt8]) -> [UInt8] {
+        Frame.encode(type: 0x0B, id: 0x8B, payload: payload)
+    }
 
     /// 请求传文件：已传字节数 + fileId + 是否实时。
     public static func transferFile(id: UInt32, offset: UInt32 = 0, realtime: Bool) -> [UInt8] {
@@ -60,6 +72,8 @@ public enum Rx {
     public static let battery: (UInt8, UInt8) = (0x01, 0x03)
     public static let charging: (UInt8, UInt8) = (0x01, 0x04)
     public static let syncTime: (UInt8, UInt8) = (0x01, 0xA6)
+    public static let accountEmail: (UInt8, UInt8) = (0x0B, 0x03)
+    public static let auth: (UInt8, UInt8) = (0x0B, 0x8B)
     public static let record: (UInt8, UInt8) = (0x18, 0x82)
     public static let encrypt: (UInt8, UInt8) = (0x2E, 0x01)
     // 0x1A / 0x1B 传输类

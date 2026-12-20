@@ -65,7 +65,7 @@ public struct DeviceInfo: CustomStringConvertible {
     }
 }
 
-public struct RecordingFile: Sendable {
+public struct RecordingFile: Equatable, Sendable {
     public let id: UInt32
     public let endTime: UInt32?
     /// 文件列表里这个字段 PROTOCOL.md 叫 size，实测是**时长毫秒数**：
@@ -87,7 +87,7 @@ public struct RecordingFile: Sendable {
     public var startDate: Date? { id > 1_500_000_000 ? Date(timeIntervalSince1970: TimeInterval(id)) : nil }
 }
 
-public struct FileListPage {
+public struct FileListPage: Equatable {
     public let files: [RecordingFile]
     public let declaredCount: Int
 

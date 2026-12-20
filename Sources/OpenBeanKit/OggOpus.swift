@@ -41,7 +41,13 @@ public enum OggOpus {
     }
 
     static func opusHead() -> [UInt8] {
-        Array("OpusHead".utf8) + [1, 1] + u16le(312) + u32le(48000) + u16le(0) + [0]
+        var b = Array("OpusHead".utf8)
+        b += [1, 1]
+        b += u16le(312)
+        b += u32le(48000)
+        b += u16le(0)
+        b.append(0)
+        return b
     }
 
     static func opusTags() -> [UInt8] {

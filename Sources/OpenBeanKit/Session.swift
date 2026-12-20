@@ -74,6 +74,9 @@ final class TransferState {
     var sliceFrames = 0
     /// 每个新帧（解密后）到达时在 BLE 队列上回调
     var onFrame: ((UInt32, [UInt8]) -> Void)?
+    /// 当设备对 `1A/07` 返回单字节拒绝码（如 `0xFF` / `0xFE` / `0xFD`）时记录并回调
+    var refusedCode: UInt8?
+    var onRefused: ((UInt8) -> Void)?
     /// 常驻直播模式：不把每帧存入 chunks/arrivals/packets，避免长时间运行内存持续增长
     var discardFrames = false
     var lastStreamSeq: UInt32?
@@ -97,7 +100,7 @@ public final class D3200Session {
         _ = try await link.request(Cmd.syncTime(), label: "同步时间") { $0.type == 0x01 && $0.id == 0xA6 }
     }
 
-    /// ECDH 握手，成功后才能解密文件。
+    /// ECDH 握手，成功后才能解密文件；若本机已配置合法绑定授权则顺带完成 `0B/8B` 连接认证。
     public func handshake() async throws {
         let p = try await link.request(Cmd.encryptHandshake(publicKey: crypto.publicKey), timeout: 12,
                                        label: "ECDH 握手") { $0.type == 0x2E && $0.id == 0x01 }
@@ -105,20 +108,64 @@ public final class D3200Session {
             throw LinkError.missing("握手回包太短（\(p.raw.count) 字节）：\(p.raw.hex)")
         }
         try crypto.complete(devicePublicKey: Array(p.raw[9..<74]), deviceShared: Array(p.raw[74..<106]))
+        await authenticateIfConfigured()
+    }
+
+    /// 本次连接读取已有授权文件的状态。
+    public internal(set) var authLoadStatus: BindingCredentials.LoadStatus?
+    /// 本次连接 `0B/8B` 的认证结果；未配置授权文件或设备未回包时为 nil。
+    public internal(set) var authResult: RecorderBinding.AuthResult?
+    /// 固件 03.6x 等在认证后 `1B/0E` 回空载荷，改用 `1A/0E`（每条 8 字节）并在本次连接内复用。
+    private var listWith1A = false
+
+    public enum FileListReply: Equatable {
+        case refused(UInt8)
+        case emptyFallbackCandidate
+        case page(FileListPage)
+    }
+
+    /// 区分列表回包是「未授权/被拒单字节（FF/FE）」「需回退 1A/0E 的空载荷」还是正常列表页。
+    public static func classifyFileListReply(type: UInt8, payload: [UInt8]) -> FileListReply {
+        if payload.count == 1, let code = payload.first, code == 0xFF || code == 0xFE {
+            return .refused(code)
+        }
+        if payload.count < 2 {
+            return .emptyFallbackCandidate
+        }
+        return .page(FileListPage(payload: payload, withEndTime: type == 0x1B))
     }
 
     public func listFiles() async throws -> [RecordingFile] {
         var all: [UInt32: RecordingFile] = [:]
         for page in 0..<50 {
-            let p = try await link.request(Cmd.listFiles(page: page), label: "文件列表第 \(page + 1) 页") {
+            var p = try await link.request(Cmd.listFiles(page: page, withEndTime: !listWith1A), label: "文件列表第 \(page + 1) 页") {
                 Rx.isTransport($0) && $0.id == Rx.fileList
             }
-            let list = FileListPage(payload: Array(p.payload), withEndTime: p.type == 0x1B)
+            var reply = Self.classifyFileListReply(type: p.type, payload: Array(p.payload))
+            if case let .refused(code) = reply {
+                throw listRefusalError(code: code)
+            }
+            if !listWith1A, reply == .emptyFallbackCandidate {
+                listWith1A = true
+                p = try await link.request(Cmd.listFiles(page: page, withEndTime: false), label: "文件列表第 \(page + 1) 页 (1A/0E)") {
+                    Rx.isTransport($0) && $0.id == Rx.fileList
+                }
+                reply = Self.classifyFileListReply(type: p.type, payload: Array(p.payload))
+                if case let .refused(code) = reply {
+                    throw listRefusalError(code: code)
+                }
+            }
+            guard case let .page(list) = reply else { break }
             list.files.forEach { all[$0.id] = $0 }
             if list.declaredCount < 10 { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         return all.values.sorted { $0.id > $1.id }
+    }
+
+    private func listRefusalError(code: UInt8) -> LinkError {
+        let authDesc = authResult.map { "0B/8B=\($0)" } ?? "未配置已有授权文件 d3200-auth.json"
+        return LinkError.missing(String(format: "设备拒绝文件列表（返回 0x%02X，%@）", code, authDesc))
     }
 
     func installTransfer(_ st: TransferState) { install(st) }
@@ -137,6 +184,11 @@ public final class D3200Session {
             if id > 0 { st.newFileIds.append(id); if st.newFileAt == nil { st.newFileAt = Date() } }
         case Rx.fileHead:
             st.lastActivity = Date()
+            if p.payload.count == 1, let code = p.payload.first {
+                st.refusedCode = code
+                st.onRefused?(code)
+                return
+            }
             guard let head = FileHead(frame: p.raw) else { return }
             st.heads.append(head)
             if st.fileId != 0, head.fileId != st.fileId {
@@ -423,10 +475,17 @@ extension D3200Session {
         return b.count >= 9 ? readU32(b, 5) : nil
     }
 
-    /// 对正在录的文件开实时流。`onFrame` 在 BLE 队列上收到每个解密后的 Opus 帧。
-    public func startRealtime(fileId: UInt32, discardFrames: Bool = false, onFrame: @escaping (UInt32, [UInt8]) -> Void) throws -> RealtimeStream {
+    /// 对正在录的文件开实时流。`onFrame` 在 BLE 队列上收到每个解密后的 Opus 帧；
+    /// 若设备对 `1A/07` 返回单字节拒绝码（如 `0xFF`），会触发 `onRefused`。
+    public func startRealtime(
+        fileId: UInt32,
+        discardFrames: Bool = false,
+        onRefused: ((UInt8) -> Void)? = nil,
+        onFrame: @escaping (UInt32, [UInt8]) -> Void
+    ) throws -> RealtimeStream {
         let st = TransferState(fileId: fileId)
         st.discardFrames = discardFrames
+        st.onRefused = onRefused
         st.onFrame = onFrame
         let stream = RealtimeStream(fileId: fileId, state: st, session: self)
         link.sync { installTransfer(st) }

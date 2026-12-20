@@ -14,5 +14,10 @@ let package = Package(
             dependencies: ["OpenBeanKit"],
             path: "Sources/BeanMic"
         ),
+        .testTarget(
+            name: "OpenBeanKitTests",
+            dependencies: ["OpenBeanKit"],
+            path: "Tests/OpenBeanKitTests"
+        ),
     ]
 )

@@ -52,6 +52,23 @@ open ~/Applications/BeanMic.app
    - **推荐用法**：按钮绑定保持「仅麦克风」，日常直接按键盘 `fn` 触发语音输入法，秒出无冷启动延迟。
    - **按键触发用法**：在菜单栏将按钮绑定切为 `fn` / `⌥ Space` / `⌃ Space`，并按提示开启「辅助功能」权限即可。
 
+## 需要绑定密钥认证的固件（如飞书版 `05.00`）
+
+部分要求连接认证的固件（如飞书版 `05.00`）在未完成 `0B/8B` 绑定密钥认证前，会对 `1A/07`（实时流）和 `1B/0E`（文件列表）返回 `0xFF`。
+
+- **保留无凭据旧路径**：未放置凭据文件时，BeanMic 不发送任何认证帧，`04.82` / `04.92` 等无需认证的固件行为完全不变。
+- **仅读取外部已有凭据**：BeanMic 刻意**不内置**绑定/解绑（`0B/87`）功能。需要通过外部工具（如 [imraywang/openbean#3](https://github.com/imraywang/openbean/pull/3) 提供的 CLI）生成 `d3200-auth.json`，并设置权限为 `chmod 600`。
+- **查找顺序**（命中第一个存在的文件）：
+  1. 环境变量 `BEANMIC_AUTH_FILE`（如已设置）
+  2. `~/.local/share/beanmic/d3200-auth.json`
+  3. `~/Library/Application Support/openbean/d3200-auth.json`
+- **文件格式**：
+  ```json
+  {"accountId": "<账号ID>", "bindingKeyHex": "<64位十六进制密钥>"}
+  ```
+  （可选字段 `"email"` 仅在显式提供时会于 `0B/8B` 前发送 `0B/03`。）
+- **解绑与重绑风险**：仅未绑定状态的录音豆可接受新绑定；在官方 App 中解绑**可能清空录音豆上的现有录音**，且之后重新绑回官方 App 会令 Mac 端密钥失效。
+
 ## 已知限制
 
 - 录音豆仅在录音状态下推流，未录音时虚拟麦克风输出静音。
@@ -60,7 +77,7 @@ open ~/Applications/BeanMic.app
 
 ## 致谢
 
-- 底层设备协议库基于 [imraywang/openbean](https://github.com/imraywang/openbean) 的 `OpenBeanKit`（Apache-2.0）。
+- 底层设备协议库基于 [imraywang/openbean](https://github.com/imraywang/openbean) 的 `OpenBeanKit`（Apache-2.0），`0B/8B` 绑定密钥连接认证适配自 [@verkyyi](https://github.com/verkyyi) 在 [imraywang/openbean#3](https://github.com/imraywang/openbean/pull/3) 中的贡献。
 - 协议逆向参考了 [tacshi/Soundcore](https://github.com/tacshi/Soundcore) 社区文档。
 
 ## 协议
