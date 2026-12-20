@@ -60,8 +60,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "BeanMic")
             img?.isTemplate = (controller.streamPhase == .idle)
             btn.image = img
+            btn.imagePosition = .imageLeading
+
+            if controller.connectionState == .ready, controller.showBatteryInMenuBar, let bat = controller.battery {
+                let prefix = controller.isCharging ? "⚡" : ""
+                let text = " \(prefix)\(bat)%"
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+                ]
+                if bat <= 20 && !controller.isCharging {
+                    attrs[.foregroundColor] = NSColor.systemOrange
+                }
+                btn.attributedTitle = NSAttributedString(string: text, attributes: attrs)
+            } else {
+                btn.title = ""
+            }
+
             if case .streaming = controller.streamPhase {
                 btn.contentTintColor = controller.streamStalled ? .systemOrange : .systemRed
+            } else if controller.connectionState == .ready, let bat = controller.battery, bat <= 20, !controller.isCharging {
+                btn.contentTintColor = .systemOrange
             } else {
                 btn.contentTintColor = nil
             }
@@ -77,9 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case (_, .streaming):
             statusTitle = "🎙️ 正在收音 → BlackHole 2ch"
         case (.ready, _):
-            let bat = controller.battery.map { " · 电量 \($0)%" } ?? ""
             let fw = controller.firmware.map { " (\($0))" } ?? ""
-            statusTitle = "已连接：\(controller.deviceName)\(bat)\(fw)"
+            statusTitle = "已连接：\(controller.deviceName)\(fw)"
         case (.connecting, _):
             statusTitle = "正在连接录音豆…"
         case (.searching, _):
@@ -92,6 +109,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let statusEntry = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
         menu.addItem(statusEntry)
+
+        // 电池续航与设备存储详情
+        if controller.connectionState == .ready, let bat = controller.battery {
+            let batText: String
+            if controller.isCharging {
+                batText = "电池电量：\(bat)% · 充电中 ⚡"
+            } else if let hrs = controller.estimatedRemainingHours {
+                batText = String(format: "电池电量：%d%%（预计续航 ~%.1f 小时）", bat, hrs)
+            } else {
+                batText = "电池电量：\(bat)%"
+            }
+            let batEntry = NSMenuItem(title: batText, action: nil, keyEquivalent: "")
+            batEntry.isEnabled = false
+            menu.addItem(batEntry)
+
+            if let boxBat = controller.caseBattery {
+                let boxText = "充电盒电量：\(boxBat)%\(controller.caseCharging ? " · 充电中 ⚡" : "")"
+                let boxEntry = NSMenuItem(title: boxText, action: nil, keyEquivalent: "")
+                boxEntry.isEnabled = false
+                menu.addItem(boxEntry)
+            }
+
+            if controller.totalKB > 0 {
+                let freeGB = Double(controller.freeKB) / 1024.0 / 1024.0
+                let totalGB = Double(controller.totalKB) / 1024.0 / 1024.0
+                let storageEntry = NSMenuItem(
+                    title: String(format: "剩余存储：%.1f GB / %.1f GB", freeGB, totalGB),
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                storageEntry.isEnabled = false
+                menu.addItem(storageEntry)
+            }
+        }
 
         let audioEntry = NSMenuItem(
             title: controller.audioDeviceReady ? "虚拟麦克风：BlackHole 2ch ✓" : "⚠️ 未检测到 BlackHole 2ch",
@@ -153,6 +204,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoDelItem.target = self
         autoDelItem.state = controller.autoDeleteTempRecording ? .on : .off
         menu.addItem(autoDelItem)
+
+        // 菜单栏显示电量开关
+        let showBatItem = NSMenuItem(title: "在菜单栏显示电量百分比", action: #selector(toggleShowBattery), keyEquivalent: "")
+        showBatItem.target = self
+        showBatItem.state = controller.showBatteryInMenuBar ? .on : .off
+        menu.addItem(showBatItem)
 
         // 开机自启
         let loginItem = NSMenuItem(title: "开机自动启动 BeanMic", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
@@ -219,6 +276,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleAutoDelete() {
         controller.autoDeleteTempRecording.toggle()
+    }
+
+    @objc private func toggleShowBattery() {
+        controller.showBatteryInMenuBar.toggle()
     }
 
     @objc private func testShortcut() {

@@ -51,9 +51,27 @@ final class BeanController {
     private(set) var streamPhase: StreamPhase = .idle { didSet { onChange?() } }
     private(set) var deviceName: String = "soundcore Work"
     private(set) var battery: Int? { didSet { onChange?() } }
+    private(set) var isCharging: Bool = false { didSet { onChange?() } }
+    private(set) var caseBattery: Int? { didSet { onChange?() } }
+    private(set) var caseCharging: Bool = false { didSet { onChange?() } }
+    private(set) var freeKB: UInt32 = 0 { didSet { onChange?() } }
+    private(set) var totalKB: UInt32 = 0 { didSet { onChange?() } }
     private(set) var firmware: String? { didSet { onChange?() } }
     private(set) var audioDeviceReady: Bool = false { didSet { onChange?() } }
     private(set) var lastStatusNote: String = "" { didSet { onChange?() } }
+
+    /// 按官方单次连续录音约 8 小时续航估算剩余可用时长
+    var estimatedRemainingHours: Double? {
+        guard let bat = battery else { return nil }
+        return Double(bat) / 100.0 * 8.0
+    }
+
+    var showBatteryInMenuBar: Bool {
+        didSet {
+            UserDefaults.standard.set(showBatteryInMenuBar, forKey: "showBatteryInMenuBar")
+            onChange?()
+        }
+    }
 
     var shortcutMode: ShortcutMode {
         didSet {
@@ -95,6 +113,7 @@ final class BeanController {
     private var lastAudioFrameAt: Date?
     private var lastWatchdogRxBytes: Int = 0
     private var watchdogTask: Task<Void, Never>?
+    private var batteryPollTask: Task<Void, Never>?
     private var recoveringStream = false
     private(set) var streamStalled: Bool = false { didSet { onChange?() } }
 
@@ -112,6 +131,11 @@ final class BeanController {
             autoDeleteTempRecording = true
         } else {
             autoDeleteTempRecording = UserDefaults.standard.bool(forKey: "autoDeleteTempRecording")
+        }
+        if UserDefaults.standard.object(forKey: "showBatteryInMenuBar") == nil {
+            showBatteryInMenuBar = true
+        } else {
+            showBatteryInMenuBar = UserDefaults.standard.bool(forKey: "showBatteryInMenuBar")
         }
 
         hotkey.onPhysicalFnTap = { [weak self] in
@@ -135,6 +159,8 @@ final class BeanController {
     func stop() {
         watchdogTask?.cancel()
         watchdogTask = nil
+        batteryPollTask?.cancel()
+        batteryPollTask = nil
         hotkey.stopFnWatcher()
         connectTask?.cancel()
         stream?.stop()
@@ -146,6 +172,8 @@ final class BeanController {
     func reconnectNow() {
         Log.write("用户触发手动重连")
         stopWatchdog()
+        batteryPollTask?.cancel()
+        batteryPollTask = nil
         stream?.stop()
         stream = nil
         streamPhase = .idle
@@ -308,9 +336,8 @@ final class BeanController {
 
         let info = try? await s.deviceInfo()
         if let info {
-            battery = info.micBattery
-            firmware = info.firmware
-            Log.write("设备信息：firmware=\(info.firmware) battery=\(info.micBattery.map(String.init) ?? "?")% recording=\(info.recording.map(String.init) ?? "?")")
+            applyDeviceInfo(info)
+            Log.write("设备信息：firmware=\(info.firmware) battery=\(info.micBattery.map(String.init) ?? "?")% case=\(info.caseBattery.map(String.init) ?? "?")% recording=\(info.recording.map(String.init) ?? "?")")
         }
 
         s.observeEvents { [weak self] event in
@@ -330,6 +357,7 @@ final class BeanController {
         session = s
         connectionState = .ready
         lastStatusNote = ""
+        startBatteryPolling()
 
         // 常驻麦模式断线重连 / 重启自动续接：若录音豆本身已经在录音中，直接接管实时流
         if info?.recording == true {
@@ -344,9 +372,35 @@ final class BeanController {
         }
     }
 
+    private func applyDeviceInfo(_ info: DeviceInfo) {
+        if let b = info.micBattery { battery = b }
+        isCharging = info.micCharging
+        if let cb = info.caseBattery { caseBattery = cb }
+        caseCharging = info.caseCharging
+        freeKB = info.freeKB
+        totalKB = info.totalKB
+        if !info.firmware.isEmpty { firmware = info.firmware }
+    }
+
+    /// 每 5 分钟主动拉一次设备信息，确保电量、充电状态和剩余存储始终最新
+    private func startBatteryPolling() {
+        batteryPollTask?.cancel()
+        batteryPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 300_000_000_000)
+                guard !Task.isCancelled, let self, let s = self.session, self.connectionState == .ready else { return }
+                if let info = try? await s.deviceInfo() {
+                    self.applyDeviceInfo(info)
+                }
+            }
+        }
+    }
+
     private func handleDisconnect() {
         Log.write("录音豆连接断开，2 秒后自动重连")
         stopWatchdog()
+        batteryPollTask?.cancel()
+        batteryPollTask = nil
         stream?.stop()
         stream = nil
         streamPhase = .idle
@@ -365,10 +419,12 @@ final class BeanController {
 
     private func handleDeviceEvent(_ event: DeviceEvent) {
         switch event {
-        case let .battery(rec, _):
+        case let .battery(rec, box):
             if let rec { battery = rec }
-        case .charging:
-            break
+            if let box { caseBattery = box }
+        case let .charging(rec, box):
+            isCharging = rec
+            caseCharging = box
         case let .recordingStarted(fileId):
             Log.write("收到设备事件：recordingStarted fileId=\(fileId)，当前阶段=\(streamPhase)")
             notifiedFileIds.insert(fileId)
