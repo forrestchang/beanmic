@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import AVFoundation
+import CoreBluetooth
+import Foundation
+import OpenBeanKit
+
+@MainActor
+final class BeanController {
+    enum ConnectionState: Equatable {
+        case idle
+        case searching
+        case connecting
+        case ready
+        case failed(String)
+    }
+
+    enum StreamPhase: Equatable {
+        case idle
+        case startingByKeyboard
+        case streaming(fileId: UInt32, byKeyboard: Bool)
+        case stopping
+    }
+
+    private(set) var connectionState: ConnectionState = .idle { didSet { onChange?() } }
+    private(set) var streamPhase: StreamPhase = .idle { didSet { onChange?() } }
+    private(set) var deviceName: String = "soundcore Work"
+    private(set) var battery: Int? { didSet { onChange?() } }
+    private(set) var firmware: String? { didSet { onChange?() } }
+    private(set) var audioDeviceReady: Bool = false { didSet { onChange?() } }
+    private(set) var lastStatusNote: String = "" { didSet { onChange?() } }
+
+    var shortcutMode: ShortcutMode {
+        didSet {
+            UserDefaults.standard.set(shortcutMode.rawValue, forKey: "shortcutMode")
+            updateFnWatcher()
+            onChange?()
+        }
+    }
+
+    var syncKeyboardFn: Bool {
+        didSet {
+            UserDefaults.standard.set(syncKeyboardFn, forKey: "syncKeyboardFn")
+            updateFnWatcher()
+            onChange?()
+        }
+    }
+
+    var autoDeleteTempRecording: Bool {
+        didSet {
+            UserDefaults.standard.set(autoDeleteTempRecording, forKey: "autoDeleteTempRecording")
+            onChange?()
+        }
+    }
+
+    var onChange: (() -> Void)?
+
+    private let link = Link()
+    private var session: D3200Session?
+    private let audio = AudioBridge(targetName: "BlackHole 2ch")
+    private let hotkey = HotkeyManager()
+    private var decoder: OpusDecoder?
+    private var stream: RealtimeStream?
+    private var connectTask: Task<Void, Never>?
+
+    private var sessionStartedAt: Date?
+    private var notifiedFileIds: Set<UInt32> = []
+    private var frameCount = 0
+    private var sessionMaxPeak: Float = 0
+    private var firstFrameTOC: UInt8?
+
+    private let lastDeviceURL = Log.dir.appendingPathComponent("last-device.txt")
+
+    init() {
+        let savedMode = UserDefaults.standard.string(forKey: "shortcutMode")
+        shortcutMode = savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none
+        if UserDefaults.standard.object(forKey: "syncKeyboardFn") == nil {
+            syncKeyboardFn = true
+        } else {
+            syncKeyboardFn = UserDefaults.standard.bool(forKey: "syncKeyboardFn")
+        }
+        if UserDefaults.standard.object(forKey: "autoDeleteTempRecording") == nil {
+            autoDeleteTempRecording = true
+        } else {
+            autoDeleteTempRecording = UserDefaults.standard.bool(forKey: "autoDeleteTempRecording")
+        }
+
+        decoder = try? OpusDecoder()
+        hotkey.onPhysicalFnTap = { [weak self] in
+            self?.handlePhysicalFnTap()
+        }
+    }
+
+    func start() {
+        setupAudioBridge()
+        updateFnWatcher()
+
+        link.sync {
+            link.logHandler = { Log.write("BLE: \($0)") }
+            link.onDisconnect = { [weak self] in
+                Task { @MainActor in self?.handleDisconnect() }
+            }
+        }
+        startConnectLoop()
+    }
+
+    func stop() {
+        hotkey.stopFnWatcher()
+        connectTask?.cancel()
+        stream?.stop()
+        stream = nil
+        link.disconnect()
+        audio.stop()
+    }
+
+    func reconnectNow() {
+        Log.write("用户触发手动重连")
+        stream?.stop()
+        stream = nil
+        streamPhase = .idle
+        session = nil
+        link.dropConnection()
+        connectTask?.cancel()
+        connectTask = nil
+        startConnectLoop()
+    }
+
+    func testShortcut() {
+        Log.write("用户触发快捷键测试：\(shortcutMode.rawValue)")
+        hotkey.trigger(shortcutMode)
+    }
+
+    func refreshPermissions() {
+        if !HotkeyManager.isAccessibilityTrusted {
+            HotkeyManager.requestAccessibilityPrompt()
+        }
+        updateFnWatcher()
+        setupAudioBridge()
+        onChange?()
+    }
+
+    private func setupAudioBridge() {
+        do {
+            try audio.start()
+            audioDeviceReady = true
+        } catch {
+            audioDeviceReady = false
+            lastStatusNote = error.localizedDescription
+            Log.write("启动音频桥接失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func updateFnWatcher() {
+        if shortcutMode != .none && syncKeyboardFn && HotkeyManager.isAccessibilityTrusted {
+            hotkey.startFnWatcher()
+        } else {
+            hotkey.stopFnWatcher()
+        }
+    }
+
+    /// 从 Mac 菜单栏主动切换录音豆收音状态（不触发快捷键）
+    func toggleRecordingFromMac() {
+        guard connectionState == .ready, let s = session else { return }
+        switch streamPhase {
+        case .idle:
+            Log.write("用户从菜单栏启动录音豆收音")
+            streamPhase = .startingByKeyboard
+            sessionStartedAt = Date()
+            notifiedFileIds = []
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await s.startRecording()
+                    for _ in 0..<12 {
+                        if case .streaming = self.streamPhase { return }
+                        if self.streamPhase != .startingByKeyboard { return }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    guard self.streamPhase == .startingByKeyboard else { return }
+                    if let newest = try? await s.listFiles().first?.id {
+                        self.openLiveAudio(fileId: newest, byKeyboard: true)
+                    } else {
+                        self.streamPhase = .idle
+                    }
+                } catch {
+                    Log.write("菜单栏启动收音失败：\(error)")
+                    self.streamPhase = .idle
+                }
+            }
+        case let .streaming(fileId, byKeyboard):
+            Log.write("用户从菜单栏停止录音豆收音")
+            finishSession(fileId: fileId, triggeredByBeanButton: false, startedByKeyboard: byKeyboard)
+        case .startingByKeyboard, .stopping:
+            break
+        }
+    }
+
+    // MARK: BLE 连接循环
+
+    private func startConnectLoop() {
+        guard connectTask == nil else { return }
+        connectTask = Task { [weak self] in
+            guard let self else { return }
+            var backoff: UInt64 = 2
+            while !Task.isCancelled {
+                do {
+                    try await self.link.waitPoweredOn()
+                    try await self.connectOnce()
+                    backoff = 2
+                    return
+                } catch {
+                    self.connectionState = .failed("\(error)")
+                    Log.write("连接失败（\(backoff)s 后重试）：\(error)")
+                    try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
+                    backoff = min(backoff * 2, 15)
+                }
+            }
+        }
+    }
+
+    private func connectOnce() async throws {
+        connectionState = .searching
+
+        var target: CBPeripheral?
+
+        // 1. 优先取回系统里已经连着的录音豆（不广播也能秒连）
+        let connected = link.retrieveConnected()
+        if let p = connected.first {
+            Log.write("发现系统已连接的录音豆：\(p.name ?? "soundcore Work") (\(p.identifier.uuidString))")
+            target = p
+        }
+
+        // 2. 尝试上次记住的设备 UUID
+        if target == nil,
+           let savedStr = try? String(contentsOf: lastDeviceURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let uuid = UUID(uuidString: savedStr),
+           let p = link.retrieve(uuid) {
+            connectionState = .connecting
+            Log.write("尝试直连上次设备：\(uuid.uuidString)")
+            do {
+                try await link.connect(p, timeout: 6, scanAssist: true)
+                target = p
+            } catch {
+                Log.write("直连上次设备失败：\(error)，改走扫描")
+                target = nil
+            }
+        }
+
+        // 3. 主动 BLE 扫描
+        if target == nil {
+            Log.write("正在扫描录音豆（6 秒）…")
+            let found = await link.scan(seconds: 6)
+            Log.write("扫描到 \(found.count) 个候选设备：" + found.map { "\($0.name) rssi=\($0.rssi) match=\($0.serviceMatch)" }.joined(separator: ", "))
+            guard let chosen = found.first(where: \.serviceMatch) ?? found.first else {
+                throw LinkError.missing("未发现录音豆（请确认录音豆不在充电盒里或按一下机身按键唤醒）")
+            }
+            if !chosen.name.isEmpty { deviceName = chosen.name }
+            target = chosen.peripheral
+        }
+
+        guard let peripheral = target else { throw LinkError.missing("录音豆") }
+
+        if !link.sync({ link.isConnected }) {
+            connectionState = .connecting
+            try await link.connect(peripheral, timeout: 15, scanAssist: true)
+        }
+
+        _ = await link.waitForWriteLimit(timeout: 2)
+        if let name = peripheral.name, !name.isEmpty { deviceName = name }
+        try? peripheral.identifier.uuidString.write(to: lastDeviceURL, atomically: true, encoding: .utf8)
+
+        let s = D3200Session(link: link)
+        Log.write("开始 ECDH 握手…")
+        try await s.handshake()
+        Log.write("ECDH 握手成功")
+
+        let info = try? await s.deviceInfo()
+        if let info {
+            battery = info.micBattery
+            firmware = info.firmware
+            Log.write("设备信息：firmware=\(info.firmware) battery=\(info.micBattery.map(String.init) ?? "?")% recording=\(info.recording.map(String.init) ?? "?")")
+        }
+
+        s.observeEvents { [weak self] event in
+            Task { @MainActor in self?.handleDeviceEvent(event) }
+        }
+        // 记录所有非音频分片的设备主动帧，用于排查按键响应延迟与固件事件
+        link.sync {
+            let prev = link.onEvent
+            link.onEvent = { pkt in
+                if !(Rx.isTransport(pkt) && (pkt.id == Rx.fileSlice || pkt.id == Rx.fileSliceMark)) {
+                    Log.write(String(format: "BLE RX frame %02X/%02X st=%02X len=%d", pkt.type, pkt.id, pkt.status, pkt.payload.count))
+                }
+                prev?(pkt)
+            }
+        }
+
+        session = s
+        connectionState = .ready
+        lastStatusNote = ""
+
+        // 常驻麦模式断线重连 / 重启自动续接：若录音豆本身已经在录音中，直接接管实时流
+        if info?.recording == true {
+            Log.write("检测到录音豆已在录音状态，自动接管实时音频流…")
+            if let newest = try? await s.listFiles().first?.id {
+                openLiveAudio(fileId: newest, byKeyboard: false)
+            } else {
+                Log.write("自动接管失败：未读取到最新文件 id")
+            }
+        } else {
+            Log.write("录音豆就绪，等待按键触发")
+        }
+    }
+
+    private func handleDisconnect() {
+        Log.write("录音豆连接断开，2 秒后自动重连")
+        stream?.stop()
+        stream = nil
+        streamPhase = .idle
+        session = nil
+        connectionState = .searching
+        connectTask?.cancel()
+        connectTask = nil
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            self?.startConnectLoop()
+        }
+    }
+
+    // MARK: 设备事件处理（按录音豆实体按键）
+
+    private func handleDeviceEvent(_ event: DeviceEvent) {
+        switch event {
+        case let .battery(rec, _):
+            if let rec { battery = rec }
+        case .charging:
+            break
+        case let .recordingStarted(fileId):
+            Log.write("收到设备事件：recordingStarted fileId=\(fileId)，当前阶段=\(streamPhase)")
+            notifiedFileIds.insert(fileId)
+            switch streamPhase {
+            case .idle:
+                // 用户直接按了录音豆上的物理按键：开实时流 + 触发 Mac 快捷键（fn）
+                openLiveAudio(fileId: fileId, byKeyboard: false)
+                hotkey.trigger(shortcutMode)
+            case .startingByKeyboard:
+                // 键盘 fn 主动拉起的录音：只开实时流，不再发合成 fn
+                openLiveAudio(fileId: fileId, byKeyboard: true)
+            case .streaming, .stopping:
+                break
+            }
+        case .recordingStopped:
+            Log.write("收到设备事件：recordingStopped，当前阶段=\(streamPhase)")
+            switch streamPhase {
+            case let .streaming(fileId, byKeyboard):
+                // 用户按录音豆按键结束录音
+                finishSession(fileId: fileId, triggeredByBeanButton: true, startedByKeyboard: byKeyboard)
+            case .startingByKeyboard:
+                streamPhase = .idle
+            case .idle, .stopping:
+                break
+            }
+        }
+    }
+
+    // MARK: 键盘 fn 同步触发（可选，方便合盖用外接键盘时直接按 fn）
+
+    private func handlePhysicalFnTap() {
+        guard shortcutMode != .none, syncKeyboardFn, connectionState == .ready, let s = session else { return }
+
+        switch streamPhase {
+        case .idle:
+            Log.write("检测到实体键盘 fn 单击 → 拉起录音豆实时收音")
+            streamPhase = .startingByKeyboard
+            sessionStartedAt = Date()
+            notifiedFileIds = []
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await s.startRecording()
+                    // 等待 1A/06 通知（正常 0.1~0.4s 到）；没等到则兜底取最新文件号
+                    for _ in 0..<12 {
+                        if case .streaming = self.streamPhase { return }
+                        if self.streamPhase != .startingByKeyboard { return }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    guard self.streamPhase == .startingByKeyboard else { return }
+                    if let newest = try? await s.listFiles().first?.id {
+                        Log.write("未等到 1A/06，兜底使用最新文件 id=\(newest)")
+                        self.openLiveAudio(fileId: newest, byKeyboard: true)
+                    } else {
+                        Log.write("键盘 fn 拉起失败：未获取到录音文件 id")
+                        self.streamPhase = .idle
+                    }
+                } catch {
+                    Log.write("键盘 fn 拉起录音豆失败：\(error)")
+                    self.streamPhase = .idle
+                }
+            }
+
+        case let .streaming(fileId, byKeyboard):
+            Log.write("检测到实体键盘 fn 再次单击 → 停止录音豆")
+            finishSession(fileId: fileId, triggeredByBeanButton: false, startedByKeyboard: byKeyboard)
+
+        case .startingByKeyboard, .stopping:
+            break
+        }
+    }
+
+    // MARK: 实时音频流 → BlackHole 2ch
+
+    private func openLiveAudio(fileId: UInt32, byKeyboard: Bool) {
+        guard let s = session else { return }
+        do {
+            try audio.ensureRunning()
+            audioDeviceReady = true
+        } catch {
+            audioDeviceReady = false
+            Log.write("确保音频桥接运行失败：\(error.localizedDescription)")
+        }
+        if decoder == nil { decoder = try? OpusDecoder() }
+        guard let dec = decoder else {
+            Log.write("OpusDecoder 不可用")
+            streamPhase = .idle
+            return
+        }
+
+        audio.clearBuffer()
+        frameCount = 0
+        sessionMaxPeak = 0
+        firstFrameTOC = nil
+        if sessionStartedAt == nil { sessionStartedAt = Date() }
+
+        do {
+            let audioRef = audio
+            let st = try s.startRealtime(fileId: fileId, discardFrames: true) { [weak self] _, frame in
+                let toc = frame.first
+                guard let pcm = try? dec.decode(frame) else { return }
+                let peak = audioRef.feed(pcm, gain: 2.0)
+                if let self {
+                    Task { @MainActor in
+                        self.frameCount += 1
+                        if peak > self.sessionMaxPeak { self.sessionMaxPeak = peak }
+                        if self.frameCount == 1 {
+                            self.firstFrameTOC = toc
+                            Log.write(String(format: "已收到首帧实时音频并送入 BlackHole 2ch (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
+                                             toc ?? 0, pcm.frameLength, peak, self.audio.isRunning ? "true" : "false"))
+                        }
+                    }
+                }
+            }
+            stream = st
+            streamPhase = .streaming(fileId: fileId, byKeyboard: byKeyboard)
+            Log.write("实时音频流已开启 fileId=\(fileId) byKeyboard=\(byKeyboard)")
+        } catch {
+            Log.write("开启实时流失败：\(error)")
+            streamPhase = .idle
+        }
+    }
+
+    private func finishSession(fileId: UInt32, triggeredByBeanButton: Bool, startedByKeyboard: Bool) {
+        guard let s = session else {
+            stream?.stop()
+            stream = nil
+            streamPhase = .idle
+            return
+        }
+        let duration = sessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        let provenNew = notifiedFileIds.contains(fileId)
+        streamPhase = .stopping
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 给最后几百毫秒的尾音留足缓冲送进 BlackHole，避免吞掉最后一个字
+            try? await Task.sleep(nanoseconds: 380_000_000)
+
+            // 如果是由录音豆物理按键停的，发一次快捷键通知 Chatterfly 结束识别
+            if triggeredByBeanButton {
+                self.hotkey.trigger(self.shortcutMode)
+            } else {
+                // 如果是由键盘 fn 停的，发命令让录音豆暂停并收尾文件
+                _ = try? await s.pauseRecording()
+                _ = try? await s.stopRecording(fileDoneTimeout: 2.5)
+            }
+
+            let frames = self.frameCount
+            let maxPeak = self.sessionMaxPeak
+            let pulled = self.audio.consumePulledCount()
+            let toc = self.firstFrameTOC ?? 0
+            self.stream?.stop()
+            self.stream = nil
+            self.sessionStartedAt = nil
+            self.streamPhase = .idle
+            Log.write(String(format: "本次收音结束：fileId=%u，时长=%.1fs，总帧数=%d，TOC=0x%02X，峰值=%.4f，已送出样本=%d，engineRunning=%@",
+                             fileId, duration, frames, toc, maxPeak, pulled, self.audio.isRunning ? "true" : "false"))
+
+            // 自动清理本次产生的临时语音输入录音（只删明确属于本次新建的短录音）
+            if self.autoDeleteTempRecording && provenNew {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard self.streamPhase == .idle else { return }
+                do {
+                    _ = try await s.deleteFile(id: fileId) { file in
+                        if file.durationSeconds > duration + 8.0 {
+                            throw NSError(domain: "BeanMic.Delete", code: 1,
+                                          userInfo: [NSLocalizedDescriptionKey: "文件时长(\(file.durationSeconds)s)明显大于本次会话(\(duration)s)，跳过删除以保安全"])
+                        }
+                    }
+                    Log.write("已自动清理临时录音 fileId=\(fileId)")
+                } catch {
+                    Log.write("跳过自动清理 fileId=\(fileId)：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+}

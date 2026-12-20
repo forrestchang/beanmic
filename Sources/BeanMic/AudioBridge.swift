@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import AVFoundation
+import CoreAudio
+import Foundation
+import os.lock
+
+/// 线程安全定长环形缓冲区（音频回调零内存分配）
+final class AudioRingBuffer {
+    private var lock = os_unfair_lock()
+    private var storage: [Float]
+    private var readIndex = 0
+    private var writeIndex = 0
+    private var count = 0
+    private let capacity: Int
+    private var pulledNonZeroSamples: Int = 0
+
+    init(capacity: Int = 96_000) {
+        self.capacity = capacity
+        self.storage = [Float](repeating: 0, count: capacity)
+    }
+
+    func clear() {
+        os_unfair_lock_lock(&lock)
+        readIndex = 0
+        writeIndex = 0
+        count = 0
+        pulledNonZeroSamples = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func consumePulledCount() -> Int {
+        os_unfair_lock_lock(&lock)
+        let n = pulledNonZeroSamples
+        pulledNonZeroSamples = 0
+        os_unfair_lock_unlock(&lock)
+        return n
+    }
+
+    func push(_ samples: UnsafeBufferPointer<Float>, gain: Float = 2.0) -> Float {
+        var rawPeak: Float = 0
+        os_unfair_lock_lock(&lock)
+        for s in samples {
+            let a = abs(s)
+            if a > rawPeak { rawPeak = a }
+            if count == capacity {
+                readIndex = (readIndex + 1) % capacity
+                count -= 1
+            }
+            let boosted = max(-1.0, min(1.0, s * gain))
+            storage[writeIndex] = boosted
+            writeIndex = (writeIndex + 1) % capacity
+            count += 1
+        }
+        os_unfair_lock_unlock(&lock)
+        return rawPeak
+    }
+
+    func pop(into dest: UnsafeMutablePointer<Float>, frameCount: Int) {
+        os_unfair_lock_lock(&lock)
+        let available = min(frameCount, count)
+        for i in 0..<available {
+            dest[i] = storage[readIndex]
+            readIndex = (readIndex + 1) % capacity
+        }
+        count -= available
+        pulledNonZeroSamples += available
+        os_unfair_lock_unlock(&lock)
+        if available < frameCount {
+            for i in available..<frameCount {
+                dest[i] = 0
+            }
+        }
+    }
+}
+
+/// 将录音豆解码后的 48kHz 单声道 Float32 PCM 实时路由到 BlackHole 2ch 输出端，
+/// 自动监听系统音频路由变化（AVAudioEngineConfigurationChange）并重建引擎，确保永不静默断流。
+final class AudioBridge {
+    let targetName: String
+    private var engine = AVAudioEngine()
+    private let ring = AudioRingBuffer(capacity: 96_000)
+    private var sourceNode: AVAudioSourceNode?
+    private var configObserver: NSObjectProtocol?
+    private var currentDeviceID: AudioDeviceID?
+    private(set) var deviceName: String?
+
+    var isRunning: Bool {
+        engine.isRunning
+    }
+
+    init(targetName: String = "BlackHole 2ch") {
+        self.targetName = targetName
+    }
+
+    deinit {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    static func findOutputDevice(named target: String) -> (id: AudioDeviceID, name: String)? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size > 0 else { return nil }
+
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
+            return nil
+        }
+
+        for id in ids {
+            guard let name = devicePropertyName(id),
+                  name.localizedCaseInsensitiveContains(target),
+                  hasOutputChannels(id) else { continue }
+            return (id, name)
+        }
+        return nil
+    }
+
+    private static func devicePropertyName(_ id: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var name: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.size)
+        let status = withUnsafeMutablePointer(to: &name) { ptr in
+            AudioObjectGetPropertyData(id, &addr, 0, nil, &size, ptr)
+        }
+        return status == noErr ? (name as String) : nil
+    }
+
+    private static func hasOutputChannels(_ id: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, raw) == noErr else { return false }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) } > 0
+    }
+
+    /// 防止系统或输入法的 audio ducking 把 BlackHole 2ch 输出静音/压低
+    func ensureDeviceUnmutedAndFullVolume() {
+        guard let devID = currentDeviceID ?? Self.findOutputDevice(named: targetName)?.id else { return }
+        var mute: UInt32 = 0
+        var mAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectSetPropertyData(devID, &mAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &mute)
+
+        var vol: Float32 = 1.0
+        var vAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectSetPropertyData(devID, &vAddr, 0, nil, UInt32(MemoryLayout<Float32>.size), &vol)
+    }
+
+    func ensureRunning() throws {
+        if engine.isRunning {
+            ensureDeviceUnmutedAndFullVolume()
+            return
+        }
+        Log.write("检测到音频引擎未运行，正在重建并启动 → \(targetName)")
+        try rebuildAndStart()
+    }
+
+    func start() throws {
+        try rebuildAndStart()
+    }
+
+    private func rebuildAndStart() throws {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        engine.stop()
+        if let src = sourceNode {
+            engine.detach(src)
+            sourceNode = nil
+        }
+
+        guard let found = Self.findOutputDevice(named: targetName) else {
+            throw NSError(domain: "BeanMic.AudioBridge", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "未找到虚拟声卡 \(targetName)"])
+        }
+
+        // 重建全新 AVAudioEngine，避免系统音频配置变更后残留旧设备绑定状态
+        let newEngine = AVAudioEngine()
+        let outputNode = newEngine.outputNode
+        guard let audioUnit = outputNode.audioUnit else {
+            throw NSError(domain: "BeanMic.AudioBridge", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "无法获取音频输出单元"])
+        }
+        var devID = found.id
+        let err = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &devID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        guard err == noErr else {
+            throw NSError(domain: "BeanMic.AudioBridge", code: Int(err),
+                          userInfo: [NSLocalizedDescriptionKey: "绑定 \(found.name) 失败 (OSStatus \(err))"])
+        }
+
+        let mono48k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        let ringRef = ring
+        let src = AVAudioSourceNode(format: mono48k) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            if let first = abl.first, let mData = first.mData {
+                let ptr = mData.assumingMemoryBound(to: Float.self)
+                ringRef.pop(into: ptr, frameCount: Int(frameCount))
+            }
+            return noErr
+        }
+
+        newEngine.attach(src)
+        newEngine.connect(src, to: newEngine.mainMixerNode, format: mono48k)
+        newEngine.connect(newEngine.mainMixerNode, to: outputNode, format: nil)
+        newEngine.prepare()
+        try newEngine.start()
+
+        engine = newEngine
+        sourceNode = src
+        currentDeviceID = found.id
+        deviceName = found.name
+        ensureDeviceUnmutedAndFullVolume()
+
+        // 监听系统音频配置变更（例如用户切换默认输入/输出、插拔外设、合盖），自动拉回运行态
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: newEngine,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            Log.write("收到系统音频配置变更通知（AVAudioEngineConfigurationChange），准备重建桥接")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                do {
+                    try self.rebuildAndStart()
+                } catch {
+                    Log.write("音频配置变更后重建失败：\(error.localizedDescription)")
+                }
+            }
+        }
+
+        Log.write("音频桥接已启动 → \(found.name) (deviceID=\(found.id), isRunning=\(newEngine.isRunning))")
+    }
+
+    func stop() {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configObserver = nil
+        }
+        engine.stop()
+        if let src = sourceNode {
+            engine.detach(src)
+            sourceNode = nil
+        }
+        ring.clear()
+        Log.write("音频桥接已停止")
+    }
+
+    func clearBuffer() {
+        ring.clear()
+    }
+
+    func consumePulledCount() -> Int {
+        ring.consumePulledCount()
+    }
+
+    @discardableResult
+    func feed(_ pcm: AVAudioPCMBuffer, gain: Float = 2.0) -> Float {
+        guard let ch = pcm.floatChannelData?[0] else { return 0 }
+        let frames = Int(pcm.frameLength)
+        guard frames > 0 else { return 0 }
+        return ring.push(UnsafeBufferPointer(start: ch, count: frames), gain: gain)
+    }
+}

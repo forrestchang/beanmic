@@ -1,0 +1,68 @@
+# BeanMic
+
+**把安克 AI 录音豆（soundcore Work / D3200，含国内飞书版）变成 Mac 实时外置麦克风——MacBook 合盖也能用。**
+
+[English](README.md)
+
+## 为什么做 BeanMic？
+
+Apple Silicon 和 T2 芯片的 MacBook 合盖后会从硬件层断开内置麦克风；而安克 AI 录音豆（特别是国内飞书版）默认不支持作为 macOS 系统外置麦克风使用。
+
+**BeanMic** 是一个轻量的原生 macOS 菜单栏工具，通过蓝牙 BLE 直接接管录音豆的实时加密音频流（**48 kHz 全频带 Opus**），本地解密解码后实时送入 **[BlackHole 2ch](https://existential.audio/blackhole/)** 虚拟声卡。你电脑上原有的语音输入法（Chatterfly、Typeless、闪电说、Wispr Flow 等）直接选 `BlackHole 2ch` 即可收音，不用换输入法。
+
+## 核心特性
+
+- **48 kHz 实时虚拟麦克风**：基于系统原生 AudioToolbox 解码，端到端延迟约 0.3～0.5 秒。
+- **两种使用模式**：
+  - **常驻外置麦模式（推荐）**：录音豆常亮持续收音，按钮设为「仅麦克风」，语音输入仍由键盘快捷键（如 `fn`）触发——**0 冷启动延迟**，体验最顺手。
+  - **按钮绑定快捷键模式（可选）**：把录音豆实体按钮绑定到 `fn`、`⌥ Space` 或 `⌃ Space`，按录音豆自动唤起/结束语音输入法（也支持键盘 `fn` 反向拉起录音豆）。
+- **为全天常开而优化**：
+  - 纯流式处理，常开一整天内存恒定不涨。
+  - 系统切换音频设备、蓝牙波动重连或休眠唤醒时自动续接当前录音流。
+  - 自动防止输入法的自动降音（Audio Ducking）把 `BlackHole 2ch` 压低或静音。
+  - 停止录音后自动清理设备端产生的临时录音文件，不占存储空间。
+  - 支持菜单栏一键 **开机自动启动** 与远程开关收音。
+- **纯本地、零外部依赖**：纯 Swift 实现，不经过任何云端服务器。已在 macOS Apple Silicon + 固件 `04.92` 实测通过。
+
+## 环境准备
+
+- macOS 14+（推荐 Apple Silicon）
+- Xcode / Swift 编译环境
+- 安装虚拟声卡 **BlackHole 2ch**：
+
+```bash
+brew install blackhole-2ch && sudo killall coreaudiod
+```
+
+## 编译与安装
+
+```bash
+git clone https://github.com/forrestchang/beanmic.git
+cd beanmic
+chmod +x scripts/build-app.sh
+./scripts/build-app.sh
+open ~/Applications/BeanMic.app
+```
+
+## 使用步骤
+
+1. 首次启动按系统弹窗授予 **蓝牙权限**。
+2. 在 **系统设置 → 声音 → 输入**（或语音输入法设置内）将麦克风设为 **`BlackHole 2ch`**。
+3. 按一下录音豆开机收音（或在菜单栏点「立即开启录音豆收音」）：
+   - **推荐用法**：按钮绑定保持「仅麦克风」，日常直接按键盘 `fn` 触发语音输入法，秒出无冷启动延迟。
+   - **按键触发用法**：在菜单栏将按钮绑定切为 `fn` / `⌥ Space` / `⌃ Space`，并按提示开启「辅助功能」权限即可。
+
+## 已知限制
+
+- 录音豆仅在录音状态下推流，未录音时虚拟麦克风输出静音。
+- 物理按键本身存在约 0.5～1 秒的硬件起录延迟，因此桌面办公场景更推荐使用「常驻外置麦 + 键盘快捷键」模式。
+- 建议暂不随意升级官方新固件，避免蓝牙认证协议变更影响连接。
+
+## 致谢
+
+- 底层设备协议库基于 [imraywang/openbean](https://github.com/imraywang/openbean) 的 `OpenBeanKit`（Apache-2.0）。
+- 协议逆向参考了 [tacshi/Soundcore](https://github.com/tacshi/Soundcore) 社区文档。
+
+## 协议
+
+[Apache License 2.0](LICENSE)，详见 [NOTICE](NOTICE)。

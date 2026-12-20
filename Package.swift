@@ -1,0 +1,18 @@
+// swift-tools-version: 5.10
+import PackageDescription
+
+let package = Package(
+    name: "BeanMic",
+    platforms: [.macOS(.v14)],
+    targets: [
+        .target(
+            name: "OpenBeanKit",
+            path: "Sources/OpenBeanKit"
+        ),
+        .executableTarget(
+            name: "BeanMic",
+            dependencies: ["OpenBeanKit"],
+            path: "Sources/BeanMic"
+        ),
+    ]
+)

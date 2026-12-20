@@ -1,0 +1,19 @@
+BeanMic
+Copyright 2026 Jiayuan Zhang
+
+This product includes software derived from OpenBeanKit (https://github.com/imraywang/openbean),
+licensed under the Apache License, Version 2.0:
+  Copyright 2026 The openbean authors
+
+Modifications to OpenBeanKit (Sources/OpenBeanKit/):
+  - Link.swift: added `retrieveConnected()` to attach to peripherals already connected via macOS Bluetooth.
+  - Session.swift: added `discardFrames` streaming mode in `TransferState` / `startRealtime` for constant-memory live audio bridging.
+
+Protocol research acknowledgements:
+  - imraywang/openbean (https://github.com/imraywang/openbean)
+  - tacshi/Soundcore (https://github.com/tacshi/Soundcore)
+
+Disclaimer:
+This project is not affiliated with, endorsed by, or sponsored by Anker Innovations or Feishu/Lark.
+"soundcore", "Anker", and "BlackHole" are trademarks of their respective owners and are used here
+only to identify the hardware and virtual audio driver this software works with.
