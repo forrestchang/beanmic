@@ -66,13 +66,6 @@ final class BeanController {
         return Double(bat) / 100.0 * 8.0
     }
 
-    var showBatteryInMenuBar: Bool {
-        didSet {
-            UserDefaults.standard.set(showBatteryInMenuBar, forKey: "showBatteryInMenuBar")
-            onChange?()
-        }
-    }
-
     var shortcutMode: ShortcutMode {
         didSet {
             UserDefaults.standard.set(shortcutMode.rawValue, forKey: "shortcutMode")
@@ -131,11 +124,6 @@ final class BeanController {
             autoDeleteTempRecording = true
         } else {
             autoDeleteTempRecording = UserDefaults.standard.bool(forKey: "autoDeleteTempRecording")
-        }
-        if UserDefaults.standard.object(forKey: "showBatteryInMenuBar") == nil {
-            showBatteryInMenuBar = true
-        } else {
-            showBatteryInMenuBar = UserDefaults.standard.bool(forKey: "showBatteryInMenuBar")
         }
 
         hotkey.onPhysicalFnTap = { [weak self] in
