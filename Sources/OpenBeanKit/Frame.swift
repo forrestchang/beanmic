@@ -55,7 +55,7 @@ public struct FrameAssembler {
             }
             i = start
             let total = Int(buf[i + 7]) | Int(buf[i + 8]) << 8
-            if total < 10 { i += 1; continue }
+            if total < 10 || total > 4096 { i += 1; continue }
             if i + total > buf.count { break } // 不完整，等下一包
             let frame = Array(buf[i..<(i + total)])
             if Frame.checksum(frame[0..<(total - 1)]) == frame[total - 1] {

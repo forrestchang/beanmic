@@ -176,7 +176,13 @@ public final class D3200Session {
             if st.discardFrames {
                 st.sliceFrames += 1
                 for s in slices {
-                    let isNew = st.lastStreamSeq.map { s.seq > $0 } ?? true
+                    // 仅去重紧邻的重复/轻微乱序帧；若发生新分段 seq 归零或大幅回跳则自动重置，避免锁死
+                    let isNew: Bool
+                    if let last = st.lastStreamSeq {
+                        isNew = (s.seq > last) || (last - s.seq > 100)
+                    } else {
+                        isNew = true
+                    }
                     if isNew { st.lastStreamSeq = s.seq }
                     st.slices += 1
                     if isNew, let d = st.decryptor, let plain = try? d.decrypt(seq: s.seq, data: s.data) {

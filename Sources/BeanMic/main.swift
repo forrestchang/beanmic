@@ -61,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             img?.isTemplate = (controller.streamPhase == .idle)
             btn.image = img
             if case .streaming = controller.streamPhase {
-                btn.contentTintColor = .systemRed
+                btn.contentTintColor = controller.streamStalled ? .systemOrange : .systemRed
             } else {
                 btn.contentTintColor = nil
             }
@@ -72,6 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 状态摘要
         let statusTitle: String
         switch (controller.connectionState, controller.streamPhase) {
+        case (_, .streaming) where controller.streamStalled:
+            statusTitle = "⚠️ 音频流中断，正在自动恢复…"
         case (_, .streaming):
             statusTitle = "🎙️ 正在收音 → BlackHole 2ch"
         case (.ready, _):

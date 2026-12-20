@@ -5,6 +5,31 @@ import CoreBluetooth
 import Foundation
 import OpenBeanKit
 
+/// 仅在 BLE 串行队列上访问的解码状态封装，异常时自动重建 OpusDecoder，避免单帧损坏导致整条流静默
+private final class StreamDecoderBox: @unchecked Sendable {
+    private var decoder: OpusDecoder?
+    private var consecutiveErrors = 0
+
+    init() {
+        decoder = try? OpusDecoder()
+    }
+
+    var isReady: Bool { decoder != nil }
+
+    func decode(_ frame: [UInt8]) -> AVAudioPCMBuffer? {
+        if let dec = decoder, let pcm = try? dec.decode(frame) {
+            consecutiveErrors = 0
+            return pcm
+        }
+        consecutiveErrors += 1
+        if consecutiveErrors == 1 || consecutiveErrors % 25 == 0 {
+            Log.write(String(format: "Opus 解码失败（连续 %d 次，TOC=0x%02X），重置解码器", consecutiveErrors, frame.first ?? 0))
+            decoder = try? OpusDecoder()
+        }
+        return nil
+    }
+}
+
 @MainActor
 final class BeanController {
     enum ConnectionState: Equatable {
@@ -59,7 +84,6 @@ final class BeanController {
     private var session: D3200Session?
     private let audio = AudioBridge(targetName: "BlackHole 2ch")
     private let hotkey = HotkeyManager()
-    private var decoder: OpusDecoder?
     private var stream: RealtimeStream?
     private var connectTask: Task<Void, Never>?
 
@@ -68,6 +92,11 @@ final class BeanController {
     private var frameCount = 0
     private var sessionMaxPeak: Float = 0
     private var firstFrameTOC: UInt8?
+    private var lastAudioFrameAt: Date?
+    private var lastWatchdogRxBytes: Int = 0
+    private var watchdogTask: Task<Void, Never>?
+    private var recoveringStream = false
+    private(set) var streamStalled: Bool = false { didSet { onChange?() } }
 
     private let lastDeviceURL = Log.dir.appendingPathComponent("last-device.txt")
 
@@ -85,7 +114,6 @@ final class BeanController {
             autoDeleteTempRecording = UserDefaults.standard.bool(forKey: "autoDeleteTempRecording")
         }
 
-        decoder = try? OpusDecoder()
         hotkey.onPhysicalFnTap = { [weak self] in
             self?.handlePhysicalFnTap()
         }
@@ -105,6 +133,8 @@ final class BeanController {
     }
 
     func stop() {
+        watchdogTask?.cancel()
+        watchdogTask = nil
         hotkey.stopFnWatcher()
         connectTask?.cancel()
         stream?.stop()
@@ -115,9 +145,11 @@ final class BeanController {
 
     func reconnectNow() {
         Log.write("用户触发手动重连")
+        stopWatchdog()
         stream?.stop()
         stream = nil
         streamPhase = .idle
+        streamStalled = false
         session = nil
         link.dropConnection()
         connectTask?.cancel()
@@ -314,9 +346,11 @@ final class BeanController {
 
     private func handleDisconnect() {
         Log.write("录音豆连接断开，2 秒后自动重连")
+        stopWatchdog()
         stream?.stop()
         stream = nil
         streamPhase = .idle
+        streamStalled = false
         session = nil
         connectionState = .searching
         connectTask?.cancel()
@@ -418,8 +452,9 @@ final class BeanController {
             audioDeviceReady = false
             Log.write("确保音频桥接运行失败：\(error.localizedDescription)")
         }
-        if decoder == nil { decoder = try? OpusDecoder() }
-        guard let dec = decoder else {
+        // 每次开流都使用全新解码器，防止上一次流的异常帧污染 AudioConverter 内部状态
+        let decBox = StreamDecoderBox()
+        guard decBox.isReady else {
             Log.write("OpusDecoder 不可用")
             streamPhase = .idle
             return
@@ -429,28 +464,34 @@ final class BeanController {
         frameCount = 0
         sessionMaxPeak = 0
         firstFrameTOC = nil
+        lastAudioFrameAt = Date()
+        lastWatchdogRxBytes = link.rxBytes
+        streamStalled = false
         if sessionStartedAt == nil { sessionStartedAt = Date() }
 
         do {
             let audioRef = audio
             let st = try s.startRealtime(fileId: fileId, discardFrames: true) { [weak self] _, frame in
                 let toc = frame.first
-                guard let pcm = try? dec.decode(frame) else { return }
+                guard let pcm = decBox.decode(frame) else { return }
                 let peak = audioRef.feed(pcm, gain: 2.0)
-                if let self {
-                    Task { @MainActor in
-                        self.frameCount += 1
-                        if peak > self.sessionMaxPeak { self.sessionMaxPeak = peak }
-                        if self.frameCount == 1 {
-                            self.firstFrameTOC = toc
-                            Log.write(String(format: "已收到首帧实时音频并送入 BlackHole 2ch (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
-                                             toc ?? 0, pcm.frameLength, peak, self.audio.isRunning ? "true" : "false"))
-                        }
+                let now = Date()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lastAudioFrameAt = now
+                    if self.streamStalled { self.streamStalled = false }
+                    self.frameCount += 1
+                    if peak > self.sessionMaxPeak { self.sessionMaxPeak = peak }
+                    if self.frameCount == 1 {
+                        self.firstFrameTOC = toc
+                        Log.write(String(format: "已收到首帧实时音频并送入 BlackHole 2ch (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
+                                         toc ?? 0, pcm.frameLength, peak, self.audio.isRunning ? "true" : "false"))
                     }
                 }
             }
             stream = st
             streamPhase = .streaming(fileId: fileId, byKeyboard: byKeyboard)
+            startWatchdog()
             Log.write("实时音频流已开启 fileId=\(fileId) byKeyboard=\(byKeyboard)")
         } catch {
             Log.write("开启实时流失败：\(error)")
@@ -458,7 +499,88 @@ final class BeanController {
         }
     }
 
+    // MARK: 实时流自愈看门狗（解决长时间常开后蓝牙静默断流 / 设备分片 / 引擎暂停）
+
+    private func startWatchdog() {
+        watchdogTask?.cancel()
+        watchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                await self.checkStreamHealth()
+            }
+        }
+    }
+
+    private func stopWatchdog() {
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        recoveringStream = false
+        streamStalled = false
+    }
+
+    private func checkStreamHealth() async {
+        guard case let .streaming(fileId, byKeyboard) = streamPhase, !recoveringStream else { return }
+
+        // 1. 确保 BlackHole 输出引擎未暂停且未被输入法 ducking 静音
+        if !audio.isRunning {
+            Log.write("看门狗：检测到音频引擎暂停，自动重启 → BlackHole 2ch")
+            try? audio.ensureRunning()
+        } else {
+            audio.ensureDeviceUnmutedAndFullVolume()
+        }
+
+        // 2. 检测是否超过 3.5 秒未收到任何解码音频帧
+        guard let lastAt = lastAudioFrameAt else { return }
+        let silenceAge = Date().timeIntervalSince(lastAt)
+        guard silenceAge >= 3.5 else {
+            lastWatchdogRxBytes = link.rxBytes
+            return
+        }
+
+        let rxDelta = link.rxBytes - lastWatchdogRxBytes
+        lastWatchdogRxBytes = link.rxBytes
+        recoveringStream = true
+        streamStalled = true
+        defer { recoveringStream = false }
+
+        Log.write(String(format: "⚠️ 看门狗：已 %.1fs 未收到有效音频帧（BLE 新增字节=%d，engineRunning=%@），尝试自动恢复…",
+                         silenceAge, rxDelta, audio.isRunning ? "true" : "false"))
+
+        guard let s = session else {
+            reconnectNow()
+            return
+        }
+
+        // 探活：查询设备真实状态
+        if let info = try? await s.deviceInfo() {
+            battery = info.micBattery
+            if info.recording == true {
+                // 设备仍在录音，只是停止推流或自动切了新文件：立刻重新发 1A/07 拉流
+                let newest = (try? await s.listFiles().first?.id) ?? fileId
+                Log.write("看门狗：设备仍在录音（fileId=\(newest)），重新拉起实时音频流…")
+                stream?.stop()
+                stream = nil
+                openLiveAudio(fileId: newest, byKeyboard: byKeyboard)
+                return
+            } else {
+                // 设备已经停止录音（例如自动关机、放回充电盒或漏收了 18/82）
+                Log.write("看门狗：设备已停止录音（charging=\(info.micCharging)），同步状态为空闲")
+                stream?.stop()
+                stream = nil
+                stopWatchdog()
+                streamPhase = .idle
+                return
+            }
+        }
+
+        // deviceInfo 超时/报错：BLE 连接已假死，强制重连并自动续接
+        Log.write("看门狗：设备探活无响应，蓝牙连接已假死，强制重连…")
+        reconnectNow()
+    }
+
     private func finishSession(fileId: UInt32, triggeredByBeanButton: Bool, startedByKeyboard: Bool) {
+        stopWatchdog()
         guard let s = session else {
             stream?.stop()
             stream = nil
