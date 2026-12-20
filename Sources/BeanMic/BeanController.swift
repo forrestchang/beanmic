@@ -59,6 +59,8 @@ final class BeanController {
     private(set) var firmware: String? { didSet { onChange?() } }
     private(set) var audioDeviceReady: Bool = false { didSet { onChange?() } }
     private(set) var lastStatusNote: String = "" { didSet { onChange?() } }
+    private(set) var authStatusSummary: String? { didSet { onChange?() } }
+    private(set) var streamRefusedNote: String? { didSet { onChange?() } }
 
     /// 按官方单次连续录音约 8 小时续航估算剩余可用时长
     var estimatedRemainingHours: Double? {
@@ -108,6 +110,7 @@ final class BeanController {
     private var watchdogTask: Task<Void, Never>?
     private var batteryPollTask: Task<Void, Never>?
     private var recoveringStream = false
+    private var streamRefusedCode: UInt8?
     private(set) var streamStalled: Bool = false { didSet { onChange?() } }
 
     private let lastDeviceURL = Log.dir.appendingPathComponent("last-device.txt")
@@ -166,6 +169,9 @@ final class BeanController {
         stream = nil
         streamPhase = .idle
         streamStalled = false
+        streamRefusedCode = nil
+        streamRefusedNote = nil
+        authStatusSummary = nil
         session = nil
         link.dropConnection()
         connectTask?.cancel()
@@ -321,6 +327,16 @@ final class BeanController {
         Log.write("开始 ECDH 握手…")
         try await s.handshake()
         Log.write("ECDH 握手成功")
+        recordAuthStatus(from: s)
+
+        if s.authResult == .ok {
+            do {
+                try await s.syncTime()
+                Log.write("认证后校时（01/A6）成功")
+            } catch {
+                Log.write("认证后校时（01/A6）未通过：\(error)")
+            }
+        }
 
         let info = try? await s.deviceInfo()
         if let info {
@@ -393,6 +409,9 @@ final class BeanController {
         stream = nil
         streamPhase = .idle
         streamStalled = false
+        streamRefusedCode = nil
+        streamRefusedNote = nil
+        authStatusSummary = nil
         session = nil
         connectionState = .searching
         connectTask?.cancel()
@@ -511,28 +530,40 @@ final class BeanController {
         lastAudioFrameAt = Date()
         lastWatchdogRxBytes = link.rxBytes
         streamStalled = false
+        streamRefusedCode = nil
+        streamRefusedNote = nil
         if sessionStartedAt == nil { sessionStartedAt = Date() }
 
         do {
             let audioRef = audio
-            let st = try s.startRealtime(fileId: fileId, discardFrames: true) { [weak self] _, frame in
-                let toc = frame.first
-                guard let pcm = decBox.decode(frame) else { return }
-                let peak = audioRef.feed(pcm, gain: 2.0)
-                let now = Date()
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.lastAudioFrameAt = now
-                    if self.streamStalled { self.streamStalled = false }
-                    self.frameCount += 1
-                    if peak > self.sessionMaxPeak { self.sessionMaxPeak = peak }
-                    if self.frameCount == 1 {
-                        self.firstFrameTOC = toc
-                        Log.write(String(format: "已收到首帧实时音频并送入 BlackHole 2ch (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
-                                         toc ?? 0, pcm.frameLength, peak, self.audio.isRunning ? "true" : "false"))
+            let st = try s.startRealtime(
+                fileId: fileId,
+                discardFrames: true,
+                onRefused: { [weak self] code in
+                    Task { @MainActor [weak self] in
+                        self?.handleRealtimeStreamRefused(fileId: fileId, code: code)
+                    }
+                },
+                onFrame: { [weak self] _, frame in
+                    let toc = frame.first
+                    guard let pcm = decBox.decode(frame) else { return }
+                    let peak = audioRef.feed(pcm, gain: 2.0)
+                    let now = Date()
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.lastAudioFrameAt = now
+                        if self.streamStalled { self.streamStalled = false }
+                        if self.streamRefusedNote != nil { self.streamRefusedNote = nil }
+                        self.frameCount += 1
+                        if peak > self.sessionMaxPeak { self.sessionMaxPeak = peak }
+                        if self.frameCount == 1 {
+                            self.firstFrameTOC = toc
+                            Log.write(String(format: "已收到首帧实时音频并送入 BlackHole 2ch (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
+                                             toc ?? 0, pcm.frameLength, peak, self.audio.isRunning ? "true" : "false"))
+                        }
                     }
                 }
-            }
+            )
             stream = st
             streamPhase = .streaming(fileId: fileId, byKeyboard: byKeyboard)
             startWatchdog()
@@ -540,6 +571,61 @@ final class BeanController {
         } catch {
             Log.write("开启实时流失败：\(error)")
             streamPhase = .idle
+        }
+    }
+
+    private func recordAuthStatus(from s: D3200Session) {
+        switch s.authLoadStatus {
+        case let .loaded(_, source):
+            if let result = s.authResult {
+                Log.write("绑定密钥认证 0B/8B：\(result)（来源：\(source.path)）")
+                switch result {
+                case .ok:
+                    authStatusSummary = "设备授权：0B/8B 已通过"
+                case .rejected:
+                    authStatusSummary = "设备授权：0B/8B 被拒 (0xFF，密钥不匹配或时钟偏差)"
+                case .noKeyOnDevice:
+                    authStatusSummary = "设备授权：设备无绑定密钥 (0xFD)"
+                case let .other(code):
+                    authStatusSummary = String(format: "设备授权：0B/8B 返回 0x%02X", code)
+                }
+            } else {
+                Log.write("绑定密钥认证 0B/8B：无回包或超时（来源：\(source.path)）")
+                authStatusSummary = "设备授权：0B/8B 无回包或超时"
+            }
+        case let .invalid(source, reason):
+            Log.write("绑定密钥认证 0B/8B：跳过（授权文件无效：\(source.path)，原因：\(reason)）")
+            authStatusSummary = "设备授权：配置文件格式无效"
+        case .missing:
+            Log.write("绑定密钥认证 0B/8B：未配置 d3200-auth.json，跳过")
+            authStatusSummary = nil
+        case nil:
+            authStatusSummary = nil
+        }
+    }
+
+    private func handleRealtimeStreamRefused(fileId: UInt32, code: UInt8) {
+        let alreadyReported = (streamRefusedCode == code)
+        streamRefusedCode = code
+        stopWatchdog()
+        streamStalled = true
+
+        let note: String
+        switch session?.authResult {
+        case .ok:
+            note = String(format: "0B/8B 已通过但 1A/07 实时流仍被拒 (0x%02X)", code)
+        case .rejected:
+            note = String(format: "1A/07 实时流被拒 (0x%02X)：0B/8B 密钥不匹配或时钟偏差", code)
+        case .noKeyOnDevice:
+            note = String(format: "1A/07 实时流被拒 (0x%02X)：设备无绑定密钥 (0xFD)", code)
+        case let .other(authCode):
+            note = String(format: "1A/07 实时流被拒 (0x%02X)：0B/8B 返回 0x%02X", code, authCode)
+        case nil:
+            note = String(format: "1A/07 实时流被拒 (0x%02X)：未配置已有绑定授权", code)
+        }
+        streamRefusedNote = note
+        if !alreadyReported {
+            Log.write("⚠️ 实时音频流请求被设备拒绝（fileId=\(fileId)）：\(note)；已停止看门狗重复拉流")
         }
     }
 

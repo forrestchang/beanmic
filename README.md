@@ -52,6 +52,23 @@ open ~/Applications/BeanMic.app
    - **Recommended**: Keep button binding set to **Mic Only** and use your normal keyboard hotkey (`fn`, etc.) in your voice input app for instant zero-latency dictation.
    - **Optional**: If you want the recorder's button to trigger a macOS shortcut (`fn`, `⌥ Space`, `⌃ Space`), select it in the menu bar and grant **Accessibility** permission.
 
+## Firmware Requiring Binding-Key Auth (e.g. Feishu Edition `05.00`)
+
+Newer auth-gated firmware (such as Feishu edition `05.00`) returns `0xFF` to `1A/07` (live stream) and `1B/0E` (file list) unless the host authenticates with `0B/8B` on each connection.
+
+- **Unchanged legacy path**: If no credentials file is present, BeanMic sends no auth frames and behaves exactly as before on `04.82` / `04.92`.
+- **External credentials only**: BeanMic intentionally does **not** perform bind/unbind (`0B/87`). You must obtain `d3200-auth.json` externally (for example, using the CLI in [imraywang/openbean#3](https://github.com/imraywang/openbean/pull/3)) and store it with `chmod 600`.
+- **Search order** (first existing file wins):
+  1. `$BEANMIC_AUTH_FILE` (if set)
+  2. `~/.local/share/beanmic/d3200-auth.json`
+  3. `~/Library/Application Support/openbean/d3200-auth.json`
+- **Format**:
+  ```json
+  {"accountId": "<account-id>", "bindingKeyHex": "<64-hex-chars>"}
+  ```
+  (An optional `"email"` field triggers `0B/03` before `0B/8B` when present.)
+- **Unbinding risks**: Only an unbound recorder accepts a new bind. Unbinding in the official soundcore / Feishu app can **erase existing recordings on the device**, and binding the recorder back to the official app later invalidates the Mac-side key.
+
 ## Known Limitations
 
 - The D3200 only streams live audio while recording; when stopped, `BlackHole 2ch` outputs silence.
@@ -60,7 +77,7 @@ open ~/Applications/BeanMic.app
 
 ## Acknowledgements
 
-- Built on top of **OpenBeanKit** from [imraywang/openbean](https://github.com/imraywang/openbean) (Apache-2.0).
+- Built on top of **OpenBeanKit** from [imraywang/openbean](https://github.com/imraywang/openbean) (Apache-2.0), with `0B/8B` binding-key authentication adapted from [@verkyyi](https://github.com/verkyyi)'s contribution in [imraywang/openbean#3](https://github.com/imraywang/openbean/pull/3).
 - BLE protocol reverse-engineering community notes from [tacshi/Soundcore](https://github.com/tacshi/Soundcore).
 
 ## License
