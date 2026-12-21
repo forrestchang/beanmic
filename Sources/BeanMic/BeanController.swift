@@ -77,6 +77,17 @@ final class BeanController {
         }
     }
 
+    /// 自定义快捷键（按钮绑定选「自定义」时生效）
+    private(set) var customShortcut: CustomShortcut?
+
+    /// 菜单里展示的「按钮绑定」当前名称
+    var shortcutTitle: String {
+        if shortcutMode == .custom, let customShortcut {
+            return "自定义：\(customShortcut.displayName)"
+        }
+        return shortcutMode.label
+    }
+
     var syncKeyboardFn: Bool {
         didSet {
             UserDefaults.standard.set(syncKeyboardFn, forKey: "syncKeyboardFn")
@@ -120,6 +131,7 @@ final class BeanController {
     init() {
         let savedMode = UserDefaults.standard.string(forKey: "shortcutMode")
         shortcutMode = savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none
+        customShortcut = CustomShortcut.load()
         if UserDefaults.standard.object(forKey: "syncKeyboardFn") == nil {
             syncKeyboardFn = true
         } else {
@@ -162,6 +174,17 @@ final class BeanController {
         audio.stop()
     }
 
+    /// 首次连接只跳过失败后的退避等待，复用正在进行的扫描或连接。
+    func connectIfNeeded() {
+        guard connectionState != .ready, connectionState != .connecting else { return }
+        if case .failed = connectionState {
+            connectTask?.cancel()
+            connectTask = nil
+            connectionState = .searching
+        }
+        startConnectLoop()
+    }
+
     func reconnectNow() {
         Log.write("用户触发手动重连")
         stopWatchdog()
@@ -183,7 +206,14 @@ final class BeanController {
 
     func testShortcut() {
         Log.write("用户触发快捷键测试：\(shortcutMode.rawValue)")
-        hotkey.trigger(shortcutMode)
+        hotkey.trigger(shortcutMode, custom: customShortcut)
+    }
+
+    /// 保存自定义快捷键并切换为「自定义」绑定
+    func applyCustomShortcut(_ shortcut: CustomShortcut) {
+        shortcut.save()
+        customShortcut = shortcut
+        shortcutMode = .custom
     }
 
     func refreshPermissions() {
@@ -206,8 +236,13 @@ final class BeanController {
         }
     }
 
+    // 录制 fn 时暂停同步，避免误启停录音豆。
+    var isRecordingShortcut = false {
+        didSet { updateFnWatcher() }
+    }
+
     private func updateFnWatcher() {
-        if shortcutMode.supportsFnSync && syncKeyboardFn && HotkeyManager.isAccessibilityTrusted {
+        if !isRecordingShortcut && shortcutMode.supportsFnSync && syncKeyboardFn && HotkeyManager.isAccessibilityTrusted {
             hotkey.startFnWatcher()
         } else {
             hotkey.stopFnWatcher()
@@ -260,6 +295,7 @@ final class BeanController {
             var backoff: UInt64 = 2
             while !Task.isCancelled {
                 do {
+                    if self.connectionState != .searching { self.connectionState = .searching }
                     try await self.link.waitPoweredOn()
                     try await self.connectOnce()
                     backoff = 2
@@ -275,8 +311,6 @@ final class BeanController {
     }
 
     private func connectOnce() async throws {
-        connectionState = .searching
-
         var target: CBPeripheral?
 
         // 1. 优先取回系统里已经连着的录音豆（不广播也能秒连）
@@ -308,7 +342,7 @@ final class BeanController {
             let found = await link.scan(seconds: 6)
             Log.write("扫描到 \(found.count) 个候选设备：" + found.map { "\($0.name) rssi=\($0.rssi) match=\($0.serviceMatch)" }.joined(separator: ", "))
             guard let chosen = found.first(where: \.serviceMatch) ?? found.first else {
-                throw LinkError.missing("未发现录音豆（请确认录音豆不在充电盒里或按一下机身按键唤醒）")
+                throw LinkError.missing("录音豆（如已休眠，请按一下录音豆侧键唤醒）")
             }
             if !chosen.name.isEmpty { deviceName = chosen.name }
             target = chosen.peripheral
@@ -443,7 +477,7 @@ final class BeanController {
                 // 用户直接按了录音豆上的物理按键：开实时流成功后再触发 Mac 快捷键
                 openLiveAudio(fileId: fileId, byKeyboard: false, fromButton: true)
             case .startingByKeyboard:
-                // 键盘 fn 主动拉起的录音：只开实时流，不再发合成 fn
+                // 由键盘 fn 或菜单栏启动，由 openLiveAudio 判断是否触发微信听写
                 openLiveAudio(fileId: fileId, byKeyboard: true)
             case .streaming, .stopping:
                 break
@@ -573,7 +607,7 @@ final class BeanController {
             if freshStart && shortcutMode == .weType {
                 weType.start()
             } else if fromButton {
-                hotkey.trigger(shortcutMode)
+                hotkey.trigger(shortcutMode, custom: customShortcut)
             }
             startWatchdog()
             Log.write("实时音频流已开启 fileId=\(fileId) byKeyboard=\(byKeyboard)")
@@ -740,7 +774,7 @@ final class BeanController {
             if self.shortcutMode == .weType {
                 self.weType.finish()
             } else if triggeredByBeanButton {
-                self.hotkey.trigger(self.shortcutMode)
+                self.hotkey.trigger(self.shortcutMode, custom: self.customShortcut)
             }
             if !triggeredByBeanButton {
                 // 如果是由键盘 fn 停的，发命令让录音豆暂停并收尾文件

@@ -12,7 +12,8 @@ let package = Package(
         .executableTarget(
             name: "BeanMic",
             dependencies: ["OpenBeanKit"],
-            path: "Sources/BeanMic"
+            path: "Sources/BeanMic",
+            resources: [.embedInCode("Resources/quickstart.svg")]
         ),
         .testTarget(name: "BeanMicTests", dependencies: ["BeanMic"]),
         .testTarget(

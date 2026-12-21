@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="238" viewBox="0 0 560 238">
+  <title>连接录音豆</title>
+  <defs>
+    <linearGradient id="case" x2=".65" y2="1">
+      <stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#DFE4EA"/>
+    </linearGradient>
+    <linearGradient id="bean" x2=".9" y2=".8">
+      <stop stop-color="#FFFFFF"/><stop offset=".55" stop-color="#FAFBFD"/><stop offset="1" stop-color="#E4E8ED"/>
+    </linearGradient>
+    <linearGradient id="button" x2="1" y2="0">
+      <stop stop-color="#FFBE53"/><stop offset="1" stop-color="#ED8418"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#F3F5F7"/><stop offset="1" stop-color="#C0C7D1"/>
+    </linearGradient>
+    <style>text{font-family:-apple-system,"PingFang SC",sans-serif}</style>
+  </defs>
+  <rect x=".5" y=".5" width="559" height="237" rx="16" fill="#FAFAF9" stroke="#DFE1E3"/>
+
+  <!-- 开放式充电盒，前缘从左到右为电量灯、USB-C 和功能键 -->
+  <ellipse cx="115" cy="184" rx="79" ry="8" fill="#11161C" opacity=".1"/>
+  <rect x="32" y="55" width="164" height="129" rx="27" fill="url(#edge)" stroke="#8E97A4"/>
+  <rect x="32" y="45" width="164" height="124" rx="27" fill="url(#case)" stroke="#A5AEB9"/>
+  <path d="M35 92V73q0-25 25-25h48" fill="none" stroke="white" stroke-linecap="round"/>
+  <g fill="#737E8E">
+    <circle cx="67" cy="176" r="1.5"/><circle cx="73" cy="176" r="1.5"/><circle cx="79" cy="176" r="1.5"/>
+  </g>
+  <rect x="100" y="172" width="24" height="8" rx="4" fill="#090B0F" stroke="#646971"/>
+  <path d="M106 176h12" stroke="#5C6067" stroke-width="2" stroke-linecap="round"/>
+  <rect x="143" y="172" width="21" height="8" rx="4" fill="#F8FAFC" stroke="#515C6A" stroke-width="1.5"/>
+
+  <!-- 装在盒内的圆形录音豆，右侧录音键露在盒外 -->
+  <rect x="139" y="15" width="24" height="30" rx="6" fill="#E8EBF0" stroke="#929CAB"/>
+  <circle cx="146" cy="84" r="54" fill="#36445A" opacity=".13"/>
+  <circle cx="151" cy="78" r="52" fill="#CAD1DB" stroke="#939DAA"/>
+  <circle cx="151" cy="74" r="51" fill="url(#bean)" stroke="#9CA6B3"/>
+  <g fill="#656D77" stroke="#AAB3BE">
+    <rect x="143" y="31" width="16" height="6" rx="3"/>
+    <rect x="143" y="111" width="16" height="6" rx="3"/>
+  </g>
+  <circle cx="151" cy="45" r="7" fill="#FFA127" opacity=".16"/>
+  <circle cx="151" cy="45" r="3.5" fill="#F67C00"/>
+  <rect x="192" y="52" width="24" height="44" rx="12" fill="#FFAD36" opacity=".25"/>
+  <rect x="197" y="57" width="14" height="34" rx="7" fill="url(#button)" stroke="#AA5006"/>
+  <path d="M201 64v20" stroke="#FFD69A" stroke-width="2" stroke-linecap="round"/>
+
+  <path d="M212 74h8l12 64h10" fill="none" stroke="#D87010" stroke-width="2"/>
+  <circle cx="242" cy="138" r="3" fill="#D87010"/>
+  <path d="M154 180v18h-40" fill="none" stroke="#737D8B"/>
+  <text x="115" y="218" text-anchor="middle" font-size="12" fill="#545C68">不用按充电盒功能键</text>
+
+  <g font-size="13" fill="#343D47">
+    <text x="256" y="45" font-size="15" font-weight="600" fill="#161C24">录音豆未休眠</text>
+    <text x="256" y="70">允许 BeanMic 使用蓝牙后，</text>
+    <text x="256" y="91">录音豆会自动连接，无需按键。</text>
+    <path d="M256 116h278" stroke="#D9DEE4"/>
+    <text x="256" y="144" font-size="15" font-weight="600" fill="#954302">录音豆已休眠</text>
+    <text x="256" y="169">按一下录音豆侧键，盒内也能按。</text>
+    <text x="256" y="190">指示灯亮起后，点击「连接」。</text>
+  </g>
+</svg>
