@@ -9,6 +9,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let controller = BeanController()
     private var permTimer: Timer?
+    private var shortcutRecorder: ShortcutRecorderWindowController?
+    private var quickStartPanel: NSPanel?
+    private let guidePages = NSView()
+    private lazy var guideTabs = NSSegmentedControl(labels: ["首次连接", "使用方法"], trackingMode: .selectOne,
+                                                    target: self, action: #selector(selectGuidePage(_:)))
+    private let quickStartStatus = NSTextField(labelWithString: "")
+    private lazy var connectButton = NSButton(title: "连接", target: self, action: #selector(connectFromGuide))
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -22,6 +29,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if controller.shortcutMode != .none && !HotkeyManager.isAccessibilityTrusted {
             startPermissionPolling()
+        }
+
+        if !UserDefaults.standard.bool(forKey: "didShowQuickStart") {
+            DispatchQueue.main.async { [weak self] in self?.showQuickStart() }
         }
     }
 
@@ -92,6 +103,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case (.idle, _):
             statusTitle = "初始化中…"
         }
+        quickStartStatus.stringValue = statusTitle
+        switch controller.connectionState {
+        case .ready:
+            if case .streaming = controller.streamPhase {
+                quickStartStatus.stringValue = "已连接 · \(statusTitle)"
+            }
+            connectButton.title = "完成"
+            connectButton.isEnabled = true
+        case .connecting:
+            connectButton.title = "连接中…"
+            connectButton.isEnabled = false
+        case .searching where !connectButton.isEnabled:
+            break // 用户已点击连接，等待当前扫描结束。
+        default:
+            connectButton.title = "连接"
+            connectButton.isEnabled = true
+        }
         let statusEntry = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
         menu.addItem(statusEntry)
@@ -138,6 +166,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(axEntry)
         }
 
+        let quickStartItem = NSMenuItem(title: "快速上手…", action: #selector(showQuickStart), keyEquivalent: "")
+        quickStartItem.target = self
+        menu.addItem(quickStartItem)
+
         menu.addItem(.separator())
 
         // 3. 核心控制与配置
@@ -153,10 +185,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recToggleItem.target = self
         menu.addItem(recToggleItem)
 
-        let shortcutItem = NSMenuItem(title: "按钮绑定：\(controller.shortcutMode.label)", action: nil, keyEquivalent: "")
+        let shortcutItem = NSMenuItem(title: "按钮绑定：\(controller.shortcutTitle)", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         for mode in ShortcutMode.allCases {
-            let item = NSMenuItem(title: mode.label, action: #selector(selectShortcut(_:)), keyEquivalent: "")
+            let title: String
+            if mode == .custom, let shortcut = controller.customShortcut {
+                title = "自定义：\(shortcut.displayName)…"
+            } else {
+                title = mode.label
+            }
+            let item = NSMenuItem(title: title, action: #selector(selectShortcut(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = mode.rawValue
             item.state = (mode == controller.shortcutMode) ? .on : .off
@@ -185,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         if controller.shortcutMode != .none {
-            let testItem = NSMenuItem(title: "测试快捷键（\(controller.shortcutMode.label)）", action: #selector(testShortcut), keyEquivalent: "")
+            let testItem = NSMenuItem(title: "测试快捷键（\(controller.shortcutTitle)）", action: #selector(testShortcut), keyEquivalent: "")
             testItem.target = self
             menu.addItem(testItem)
         }
@@ -227,11 +265,144 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func selectShortcut(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String, let mode = ShortcutMode(rawValue: raw) {
-            controller.shortcutMode = mode
-            if mode != .none && !HotkeyManager.isAccessibilityTrusted {
-                startPermissionPolling()
+        guard let raw = sender.representedObject as? String, let mode = ShortcutMode(rawValue: raw) else { return }
+        if mode == .custom {
+            openCustomShortcut()
+            return
+        }
+        controller.shortcutMode = mode
+        if mode != .none && !HotkeyManager.isAccessibilityTrusted {
+            startPermissionPolling()
+        }
+    }
+
+    private func openCustomShortcut() {
+        if shortcutRecorder == nil {
+            let recorder = ShortcutRecorderWindowController()
+            recorder.onRecordingChanged = { [weak self] active in
+                self?.controller.isRecordingShortcut = active
             }
+            recorder.onSave = { [weak self] shortcut in
+                guard let self else { return }
+                self.controller.applyCustomShortcut(shortcut)
+                if !HotkeyManager.isAccessibilityTrusted {
+                    self.startPermissionPolling()
+                }
+            }
+            shortcutRecorder = recorder
+        }
+        shortcutRecorder?.show(existing: controller.customShortcut)
+    }
+
+    @objc private func showQuickStart() {
+        // 保持主队列可用，让自动连接和状态更新在阅读引导时继续。
+        if quickStartPanel == nil {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            panel.title = "BeanMic 快速上手"
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+
+            let instructions = "允许 BeanMic 使用蓝牙后，未休眠的录音豆会自动连接。若已休眠，按一下录音豆侧键，盒内也能按，不用按充电盒功能键。指示灯亮起后，点击「连接」。"
+            let guide: NSView
+            if let image = NSImage(data: Data(PackageResources.quickstart_svg)) {
+                let view = NSImageView(image: image)
+                view.setAccessibilityLabel(instructions)
+                guide = view
+            } else {
+                guide = NSTextField(wrappingLabelWithString: instructions)
+            }
+            let size = NSSize(width: 560, height: 238)
+            for page in [guide, makeUsageGuide(size: size)] {
+                page.frame = NSRect(origin: .zero, size: size)
+                guidePages.addSubview(page)
+            }
+            guidePages.widthAnchor.constraint(equalToConstant: size.width).isActive = true
+            guidePages.heightAnchor.constraint(equalToConstant: size.height).isActive = true
+
+            quickStartStatus.lineBreakMode = .byTruncatingTail
+            quickStartStatus.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            connectButton.keyEquivalent = "\r"
+            connectButton.widthAnchor.constraint(equalToConstant: 88).isActive = true
+            let footer = NSStackView(views: [quickStartStatus, connectButton])
+            footer.distribution = .fill
+            footer.widthAnchor.constraint(equalToConstant: size.width).isActive = true
+            let stack = NSStackView(views: [guideTabs, guidePages, footer])
+            stack.orientation = .vertical
+            stack.spacing = 16
+            stack.edgeInsets = NSEdgeInsets(top: 12, left: 20, bottom: 18, right: 20)
+            panel.setContentSize(NSSize(width: size.width + 40, height: stack.fittingSize.height))
+            panel.contentView = stack
+            panel.center()
+            quickStartPanel = panel
+        }
+        guideTabs.selectedSegment = 0
+        selectGuidePage(guideTabs)
+        NSApp.activate()
+        quickStartPanel?.makeKeyAndOrderFront(nil)
+        UserDefaults.standard.set(true, forKey: "didShowQuickStart")
+    }
+
+    private func makeUsageGuide(size: NSSize) -> NSView {
+        let setup = NSTextField(labelWithString: "先在语音输入法中将麦克风设为 BlackHole 2ch。")
+        setup.font = .systemFont(ofSize: 13, weight: .medium)
+        let page = NSStackView(views: [setup])
+        page.orientation = .vertical
+        page.distribution = .equalSpacing
+        page.widthAnchor.constraint(equalToConstant: size.width).isActive = true
+        page.heightAnchor.constraint(equalToConstant: size.height).isActive = true
+
+        func addRow(_ symbol: String, _ title: String, _ actions: String..., setting: String) {
+            let divider = NSBox()
+            divider.boxType = .separator
+            page.addArrangedSubview(divider)
+
+            let icon = NSImageView()
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            icon.contentTintColor = .controlAccentColor
+            icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+            let heading = NSTextField(labelWithString: title)
+            heading.font = .systemFont(ofSize: 13, weight: .semibold)
+            heading.widthAnchor.constraint(equalToConstant: 98).isActive = true
+
+            let hint = NSTextField(labelWithString: setting)
+            hint.textColor = .secondaryLabelColor
+            hint.font = .systemFont(ofSize: 12)
+            let detail = NSStackView(views: actions.map(NSTextField.init(labelWithString:)) + [hint])
+            detail.orientation = .vertical
+            detail.alignment = .leading
+            detail.spacing = 4
+            let row = NSStackView(views: [icon, heading, detail])
+            page.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: page.widthAnchor, constant: -16).isActive = true
+            divider.widthAnchor.constraint(equalTo: row.widthAnchor).isActive = true
+        }
+
+        addRow("mic", "只用作麦克风",
+               "常驻使用时，在菜单点「开始收音」，用完点「停止收音」。",
+               "临时使用时，按一下侧键开始收音，再按一下停止。",
+               setting: "「按钮绑定」选「仅麦克风」，用输入法自己的快捷键听写。")
+        addRow("record.circle", "用侧键听写",
+               "按一下录音豆侧键开始收音和听写，再按一下同时结束。",
+               setting: "在「按钮绑定」中选输入法的听写快捷键，并授权「辅助功能」。")
+        addRow("keyboard", "用 fn 控制录音",
+               "按一下键盘上的 fn，录音豆开始录音，再按一下停止。",
+               setting: "勾选「键盘 fn 同步拉起录音豆」。仅麦克风和微信预设不支持。")
+        return page
+    }
+
+    @objc private func selectGuidePage(_ sender: NSSegmentedControl) {
+        for (index, page) in guidePages.subviews.enumerated() {
+            page.isHidden = index != sender.selectedSegment
+        }
+    }
+
+    @objc private func connectFromGuide() {
+        if controller.connectionState == .ready {
+            quickStartPanel?.close()
+        } else {
+            controller.connectIfNeeded()
+            connectButton.title = "连接中…"
+            connectButton.isEnabled = false
         }
     }
 
