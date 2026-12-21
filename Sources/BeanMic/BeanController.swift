@@ -70,6 +70,7 @@ final class BeanController {
 
     var shortcutMode: ShortcutMode {
         didSet {
+            if oldValue == .weType && shortcutMode != .weType { weType.finish() }
             UserDefaults.standard.set(shortcutMode.rawValue, forKey: "shortcutMode")
             updateFnWatcher()
             onChange?()
@@ -97,6 +98,7 @@ final class BeanController {
     private var session: D3200Session?
     private let audio = AudioBridge(targetName: "BlackHole 2ch")
     private let hotkey = HotkeyManager()
+    private var weType = WeTypeShortcut()
     private var stream: RealtimeStream?
     private var connectTask: Task<Void, Never>?
 
@@ -205,14 +207,14 @@ final class BeanController {
     }
 
     private func updateFnWatcher() {
-        if shortcutMode != .none && syncKeyboardFn && HotkeyManager.isAccessibilityTrusted {
+        if shortcutMode.supportsFnSync && syncKeyboardFn && HotkeyManager.isAccessibilityTrusted {
             hotkey.startFnWatcher()
         } else {
             hotkey.stopFnWatcher()
         }
     }
 
-    /// 从 Mac 菜单栏主动切换录音豆收音状态（不触发快捷键）
+    /// 微信模式下，菜单栏与实体键都能开始和结束输入。
     func toggleRecordingFromMac() {
         guard connectionState == .ready, let s = session else { return }
         switch streamPhase {
@@ -372,6 +374,7 @@ final class BeanController {
                 Log.write("自动接管失败：未读取到最新文件 id")
             }
         } else {
+            weType.finish()
             Log.write("录音豆就绪，等待按键触发")
         }
     }
@@ -437,9 +440,8 @@ final class BeanController {
             notifiedFileIds.insert(fileId)
             switch streamPhase {
             case .idle:
-                // 用户直接按了录音豆上的物理按键：开实时流 + 触发 Mac 快捷键（fn）
-                openLiveAudio(fileId: fileId, byKeyboard: false)
-                hotkey.trigger(shortcutMode)
+                // 用户直接按了录音豆上的物理按键：开实时流成功后再触发 Mac 快捷键
+                openLiveAudio(fileId: fileId, byKeyboard: false, fromButton: true)
             case .startingByKeyboard:
                 // 键盘 fn 主动拉起的录音：只开实时流，不再发合成 fn
                 openLiveAudio(fileId: fileId, byKeyboard: true)
@@ -463,7 +465,7 @@ final class BeanController {
     // MARK: 键盘 fn 同步触发（可选，方便合盖用外接键盘时直接按 fn）
 
     private func handlePhysicalFnTap() {
-        guard shortcutMode != .none, syncKeyboardFn, connectionState == .ready, let s = session else { return }
+        guard shortcutMode.supportsFnSync, syncKeyboardFn, connectionState == .ready, let s = session else { return }
 
         switch streamPhase {
         case .idle:
@@ -506,7 +508,7 @@ final class BeanController {
 
     // MARK: 实时音频流 → BlackHole 2ch
 
-    private func openLiveAudio(fileId: UInt32, byKeyboard: Bool) {
+    private func openLiveAudio(fileId: UInt32, byKeyboard: Bool, fromButton: Bool = false) {
         guard let s = session else { return }
         do {
             try audio.ensureRunning()
@@ -565,7 +567,14 @@ final class BeanController {
                 }
             )
             stream = st
+            let freshStart = streamPhase == .startingByKeyboard || fromButton
             streamPhase = .streaming(fileId: fileId, byKeyboard: byKeyboard)
+            // 断线续接和看门狗重启只恢复音频，不能再次切换听写。
+            if freshStart && shortcutMode == .weType {
+                weType.start()
+            } else if fromButton {
+                hotkey.trigger(shortcutMode)
+            }
             startWatchdog()
             Log.write("实时音频流已开启 fileId=\(fileId) byKeyboard=\(byKeyboard)")
         } catch {
@@ -694,6 +703,7 @@ final class BeanController {
                 openLiveAudio(fileId: newest, byKeyboard: byKeyboard)
                 return
             } else {
+                weType.finish()
                 // 设备已经停止录音（例如自动关机、放回充电盒或漏收了 18/82）
                 Log.write("看门狗：设备已停止录音（charging=\(info.micCharging)），同步状态为空闲")
                 stream?.stop()
@@ -726,10 +736,13 @@ final class BeanController {
             // 给最后几百毫秒的尾音留足缓冲送进 BlackHole，避免吞掉最后一个字
             try? await Task.sleep(nanoseconds: 380_000_000)
 
-            // 如果是由录音豆物理按键停的，发一次快捷键通知 Chatterfly 结束识别
-            if triggeredByBeanButton {
+            guard self.streamPhase == .stopping, self.session === s else { return }
+            if self.shortcutMode == .weType {
+                self.weType.finish()
+            } else if triggeredByBeanButton {
                 self.hotkey.trigger(self.shortcutMode)
-            } else {
+            }
+            if !triggeredByBeanButton {
                 // 如果是由键盘 fn 停的，发命令让录音豆暂停并收尾文件
                 _ = try? await s.pauseRecording()
                 _ = try? await s.stopRecording(fileDoneTimeout: 2.5)

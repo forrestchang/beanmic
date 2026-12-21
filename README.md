@@ -15,7 +15,7 @@ Apple Silicon and T2 MacBooks physically disconnect the built-in microphone when
 - **48 kHz live virtual microphone**: Decrypts and decodes the D3200 BLE live audio stream via Apple AudioToolbox and routes it directly to `BlackHole 2ch`.
 - **Two usage modes**:
   - **Always-On Mic Mode (Recommended)**: Keep the recorder running continuously and trigger your voice input method with your regular keyboard shortcut (e.g., `fn`). Zero cold-start latency.
-  - **Button → Shortcut Mode**: Optionally bind the recorder's physical button to synthesize `fn`, `⌥ Space`, or `⌃ Space` on macOS (plus optional reverse sync when pressing keyboard `fn`).
+  - **Button → Shortcut Mode**: Optionally bind the recorder's physical button to synthesize `fn`, `⌥ Space`, or `⌃ Space` on macOS (plus optional reverse sync when pressing keyboard `fn`). WeType users can also select Left `⌥` + Left `⌘`.
 - **Built for all-day use**:
   - Constant O(1) memory streaming (no unbounded frame accumulation).
   - Auto-recovers when macOS audio routes change (`AVAudioEngineConfigurationChange`) or when Bluetooth reconnects mid-recording.
@@ -51,6 +51,14 @@ open ~/Applications/BeanMic.app
 3. Press the button on your soundcore Work (or click **Start Recording** in the BeanMic menu bar).
    - **Recommended**: Keep button binding set to **Mic Only** and use your normal keyboard hotkey (`fn`, etc.) in your voice input app for instant zero-latency dictation.
    - **Optional**: If you want the recorder's button to trigger a macOS shortcut (`fn`, `⌥ Space`, `⌃ Space`), select it in the menu bar and grant **Accessibility** permission.
+
+### WeType (微信输入法)
+
+1. In WeType's voice input settings, set **Start Voice Input** (启动语音输入) to **Left Option + Left Command** and select `BlackHole 2ch`. Enable global shortcuts if you want to start dictation while another input method is selected.
+2. In BeanMic's **Button Binding** menu, choose **左 ⌥ + 左 ⌘（微信输入法）** and grant BeanMic Accessibility permission.
+3. With the recorder connected and idle, focus a text field. Press the button once to start dictation and again to finish. WeType inserts the text. BeanMic never presses Return. The menu bar's start and stop controls work the same way.
+
+This mode disables keyboard `fn` sync. Reconnecting to an ongoing recording does not start a new dictation. On macOS 14.2 and later, BeanMic checks WeType's microphone activity to avoid toggling dictation twice. If the status is unavailable, use the recorder for both presses.
 
 ## Firmware Requiring Binding-Key Auth (e.g. Feishu Edition `05.00`)
 

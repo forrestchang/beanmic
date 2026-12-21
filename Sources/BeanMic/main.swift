@@ -34,7 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     t.invalidate()
                     self?.permTimer = nil
                     self?.controller.refreshPermissions()
-                    Log.write("检测到辅助功能权限已授予，自动启用快捷键与 fn 同步")
+                    Log.write("检测到辅助功能权限已授予，已启用按钮快捷键")
                 }
             }
         }
@@ -165,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcutItem.submenu = sub
         menu.addItem(shortcutItem)
 
-        if controller.shortcutMode != .none {
+        if controller.shortcutMode.supportsFnSync {
             let syncFnItem = NSMenuItem(title: "键盘 fn 同步拉起录音豆", action: #selector(toggleSyncFn), keyEquivalent: "")
             syncFnItem.target = self
             syncFnItem.state = controller.syncKeyboardFn ? .on : .off
