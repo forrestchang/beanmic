@@ -6,13 +6,17 @@ import Foundation
 
 enum ShortcutMode: String, CaseIterable {
     case fn = "fn"
+    case weType = "wetype_left_option_command"
     case optionSpace = "option_space"
     case controlSpace = "control_space"
     case none = "none"
 
+    var supportsFnSync: Bool { self != .none && self != .weType }
+
     var label: String {
         switch self {
         case .fn: return "fn（单击开关）"
+        case .weType: return "左 ⌥ + 左 ⌘（微信输入法）"
         case .optionSpace: return "⌥ Space"
         case .controlSpace: return "⌃ Space"
         case .none: return "仅麦克风（不触发快捷键）"
@@ -49,6 +53,8 @@ final class HotkeyManager {
         switch mode {
         case .fn:
             sendFnTap()
+        case .weType:
+            WeTypeShortcut.send()
         case .optionSpace:
             sendCombo(keyCode: CGKeyCode(kVK_Space), flags: .maskAlternate)
         case .controlSpace:
