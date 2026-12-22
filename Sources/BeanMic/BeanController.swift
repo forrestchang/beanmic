@@ -156,8 +156,7 @@ final class BeanController {
         batteryPollTask = nil
         hotkey.stopFnWatcher()
         connectTask?.cancel()
-        stream?.stop()
-        stream = nil
+        stopLiveAudio(reason: "退出")
         link.disconnect()
         audio.stop()
     }
@@ -167,8 +166,7 @@ final class BeanController {
         stopWatchdog()
         batteryPollTask?.cancel()
         batteryPollTask = nil
-        stream?.stop()
-        stream = nil
+        stopLiveAudio(reason: "重连")
         streamPhase = .idle
         streamStalled = false
         streamRefusedCode = nil
@@ -197,7 +195,8 @@ final class BeanController {
 
     private func setupAudioBridge() {
         do {
-            try audio.start()
+            // 授权状态刷新时保留正在播放的缓冲和统计。
+            if !audio.isRunning { try audio.start() }
             audioDeviceReady = true
         } catch {
             audioDeviceReady = false
@@ -408,8 +407,7 @@ final class BeanController {
         stopWatchdog()
         batteryPollTask?.cancel()
         batteryPollTask = nil
-        stream?.stop()
-        stream = nil
+        stopLiveAudio(reason: "断线")
         streamPhase = .idle
         streamStalled = false
         streamRefusedCode = nil
@@ -546,10 +544,11 @@ final class BeanController {
                         self?.handleRealtimeStreamRefused(fileId: fileId, code: code)
                     }
                 },
-                onFrame: { [weak self] _, frame in
+                onFrame: { [weak self] sequence, frame in
                     let toc = frame.first
-                    guard let pcm = decBox.decode(frame) else { return }
-                    let peak = audioRef.feed(pcm, gain: 2.0)
+                    let pcm = decBox.decode(frame)
+                    guard let peak = audioRef.feed(pcm, sequence: sequence), let pcm else { return }
+                    let samples = pcm.frameLength
                     let now = Date()
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -561,7 +560,7 @@ final class BeanController {
                         if self.frameCount == 1 {
                             self.firstFrameTOC = toc
                             Log.write(String(format: "已收到首帧实时音频并送入 BlackHole 2ch (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
-                                             toc ?? 0, pcm.frameLength, peak, self.audio.isRunning ? "true" : "false"))
+                                             toc ?? 0, samples, peak, self.audio.isRunning ? "true" : "false"))
                         }
                     }
                 }
@@ -643,9 +642,18 @@ final class BeanController {
     private func startWatchdog() {
         watchdogTask?.cancel()
         watchdogTask = Task { [weak self] in
+            var previous = AudioStreamStats()
+            var lastReport = ProcessInfo.processInfo.systemUptime
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled, let self else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastReport >= 30 {
+                    let current = self.audio.snapshot()
+                    Log.write("收音统计（最近 \(Int(now - lastReport)) 秒）：\(current.summary(since: previous))")
+                    previous = current
+                    lastReport = now
+                }
                 await self.checkStreamHealth()
             }
         }
@@ -698,16 +706,14 @@ final class BeanController {
                 // 设备仍在录音，只是停止推流或自动切了新文件：立刻重新发 1A/07 拉流
                 let newest = (try? await s.listFiles().first?.id) ?? fileId
                 Log.write("看门狗：设备仍在录音（fileId=\(newest)），重新拉起实时音频流…")
-                stream?.stop()
-                stream = nil
+                stopLiveAudio(reason: "重新拉流")
                 openLiveAudio(fileId: newest, byKeyboard: byKeyboard)
                 return
             } else {
                 weType.finish()
                 // 设备已经停止录音（例如自动关机、放回充电盒或漏收了 18/82）
                 Log.write("看门狗：设备已停止录音（charging=\(info.micCharging)），同步状态为空闲")
-                stream?.stop()
-                stream = nil
+                stopLiveAudio(reason: "设备停止录音")
                 stopWatchdog()
                 streamPhase = .idle
                 return
@@ -719,11 +725,17 @@ final class BeanController {
         reconnectNow()
     }
 
+    private func stopLiveAudio(reason: String) {
+        guard let stream else { return }
+        stream.stop()
+        self.stream = nil
+        Log.write("收音统计（\(reason)，本段累计）：\(audio.snapshot().summary())")
+    }
+
     private func finishSession(fileId: UInt32, triggeredByBeanButton: Bool, startedByKeyboard: Bool) {
         stopWatchdog()
         guard let s = session else {
-            stream?.stop()
-            stream = nil
+            stopLiveAudio(reason: "会话失效")
             streamPhase = .idle
             return
         }
@@ -735,8 +747,15 @@ final class BeanController {
             guard let self else { return }
             // 给最后几百毫秒的尾音留足缓冲送进 BlackHole，避免吞掉最后一个字
             try? await Task.sleep(nanoseconds: 380_000_000)
-
             guard self.streamPhase == .stopping, self.session === s else { return }
+            // 侧键停止后硬件不再供帧。仅有积压时等尾音播完，总等待不超过 1 秒。
+            if triggeredByBeanButton {
+                let remaining = self.audio.snapshot().bufferedMs
+                if remaining > 0 {
+                    try? await Task.sleep(for: .milliseconds(min(620, remaining + 20)))
+                    guard self.streamPhase == .stopping, self.session === s else { return }
+                }
+            }
             if self.shortcutMode == .weType {
                 self.weType.finish()
             } else if triggeredByBeanButton {
@@ -748,16 +767,18 @@ final class BeanController {
                 _ = try? await s.stopRecording(fileDoneTimeout: 2.5)
             }
 
+            guard self.streamPhase == .stopping, self.session === s else { return }
             let frames = self.frameCount
             let maxPeak = self.sessionMaxPeak
-            let pulled = self.audio.consumePulledCount()
             let toc = self.firstFrameTOC ?? 0
             self.stream?.stop()
             self.stream = nil
+            let stats = self.audio.snapshot()
             self.sessionStartedAt = nil
             self.streamPhase = .idle
-            Log.write(String(format: "本次收音结束：fileId=%u，时长=%.1fs，总帧数=%d，TOC=0x%02X，峰值=%.4f，已送出样本=%d，engineRunning=%@",
-                             fileId, duration, frames, toc, maxPeak, pulled, self.audio.isRunning ? "true" : "false"))
+            Log.write(String(format: "本次收音结束：fileId=%u，时长=%.1fs，总帧数=%d，TOC=0x%02X，峰值=%.4f，已送出样本=%ld，engineRunning=%@，本段累计：%@",
+                             fileId, duration, frames, toc, maxPeak, stats.pulled,
+                             self.audio.isRunning ? "true" : "false", stats.summary()))
 
             // 自动清理本次产生的临时语音输入录音（只删明确属于本次新建的短录音）
             if self.autoDeleteTempRecording && provenNew {
