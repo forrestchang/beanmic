@@ -4,74 +4,146 @@ import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
+import OpenBeanKit
 import os.lock
 
-/// 线程安全低延迟环形缓冲区（音频回调零内存分配）
-/// 常驻收音模式下，设备重连或 BLE 突发包可能一次性送来多帧历史音频；
-/// 通过设置紧致的高水位上限（250ms），一旦积压超过阈值立刻裁回 100ms，
-/// 既给 BLE 抖动留足缓冲，又防止缓冲区长期滞后 1~2 秒导致尾音被吞。
+/// 每次拉流从首个序号开始计数。推算范围仅限相邻回调之间，不推测断线期间的帧数。
+struct AudioStreamStats {
+    fileprivate(set) var pulled = 0
+    fileprivate(set) var trimmed = 0
+    fileprivate(set) var shortened = 0
+    fileprivate(set) var buffered = 0
+    fileprivate(set) var missingFrames = 0
+    fileprivate(set) var decodeFailures = 0
+    private var lastSequence: UInt32?
+
+    var bufferedMs: Double { Double(buffered) / 48 }
+
+    fileprivate mutating func observe(_ sequence: UInt32) {
+        // 上游已过滤重复和轻微乱序。序号回退表示新分段或计数器回绕。
+        if let lastSequence, sequence > lastSequence {
+            missingFrames += Int(sequence - lastSequence - 1)
+        }
+        lastSequence = sequence
+    }
+
+    func summary(since previous: Self = .init()) -> String {
+        let gaps = missingFrames - previous.missingFrames
+        let failures = decodeFailures - previous.decodeFailures
+        let dropped = trimmed - previous.trimmed
+        let lost = (gaps + failures) * Int(OggOpus.samplesPerFrame) + dropped
+        let compressed = shortened - previous.shortened
+        // 按变速前的音频时长计算，包含前一窗口留在队列里的音频。
+        let total = pulled - previous.pulled + compressed + lost + buffered
+        guard total > 0 else { return "无可统计的音频帧" }
+        let percent = 100 * Double(lost) / Double(total)
+        return String(format: "序号缺帧=%ld，解码失败=%ld，缓冲丢弃=%.1fms，变速缩短=%.1fms，待播放=%.1fms，估算损失=%.1fms（%.3f%%）",
+                      gaps, failures, Double(dropped) / 48, Double(compressed) / 48, bufferedMs, Double(lost) / 48, percent)
+    }
+}
+
+/// 48 kHz 单声道，随到随播。只在积压时缩短后续帧，避免持续增加听写延迟。
 final class AudioRingBuffer {
     private var lock = os_unfair_lock()
-    private var storage: [Float]
+    private static let catchUpThreshold = 48 * 400
+    private static let capacity = 48 * 960
+    private var storage = [Float](repeating: 0, count: capacity)
     private var readIndex = 0
     private var writeIndex = 0
     private var count = 0
-    private let capacity: Int
-    private let highWaterMark: Int
-    private let trimTarget: Int
-    private var pulledNonZeroSamples: Int = 0
-    private var trimmedSamplesTotal: Int = 0
+    private var stats = AudioStreamStats()
+    private static let maxGain: Float = 2
+    private static let releaseStep = maxGain / (48 * 250)
+    private var gain = maxGain
 
-    /// 48kHz 单声道：capacity=300ms (14400)，超过 250ms (12000) 自动裁回 100ms (4800)
-    init(capacity: Int = 14_400, highWaterMark: Int = 12_000, trimTarget: Int = 4_800) {
-        self.capacity = capacity
-        self.highWaterMark = min(highWaterMark, capacity)
-        self.trimTarget = min(trimTarget, self.highWaterMark)
-        self.storage = [Float](repeating: 0, count: capacity)
-    }
-
-    func clear() {
+    func clear(preservingStats: Bool = false) {
         os_unfair_lock_lock(&lock)
+        if preservingStats {
+            stats.trimmed += count
+        } else {
+            stats = AudioStreamStats()
+        }
         readIndex = 0
         writeIndex = 0
         count = 0
-        pulledNonZeroSamples = 0
-        trimmedSamplesTotal = 0
+        gain = Self.maxGain
         os_unfair_lock_unlock(&lock)
     }
 
-    func consumeStats() -> (pulled: Int, trimmed: Int, bufferedMs: Double) {
+    func snapshot() -> AudioStreamStats {
         os_unfair_lock_lock(&lock)
-        let pulled = pulledNonZeroSamples
-        let trimmed = trimmedSamplesTotal
-        let ms = Double(count) / 48.0
-        pulledNonZeroSamples = 0
-        trimmedSamplesTotal = 0
+        var result = stats
+        result.buffered = count
         os_unfair_lock_unlock(&lock)
-        return (pulled, trimmed, ms)
+        return result
     }
 
-    func push(_ samples: UnsafeBufferPointer<Float>, gain: Float = 2.0) -> Float {
-        var rawPeak: Float = 0
+    func noteDecodeFailure(sequence: UInt32) {
         os_unfair_lock_lock(&lock)
-        for s in samples {
-            let a = abs(s)
-            if a > rawPeak { rawPeak = a }
-            if count == capacity {
-                readIndex = (readIndex + 1) % capacity
-                count -= 1
-                trimmedSamplesTotal += 1
+        stats.observe(sequence)
+        stats.decodeFailures += 1
+        os_unfair_lock_unlock(&lock)
+    }
+
+    // 20 ms 帧的首尾各保留至少 1 ms。找两段波形最接近的 8 ms 音频，交叉淡化拼接。
+    // 只在 BLE 队列上搜索，不持有音频回调的锁。
+    private static let overlap = 48 * 8
+    private static func bestOverlapShift(_ samples: UnsafeBufferPointer<Float>, excess: Int) -> Int {
+        // 超出阈值的部分分摊到后续 60 帧，最少缩短量从 2.5 ms 增至一帧的 1/3。
+        let minimum = min(320, 120 + excess / 60)
+        var best = minimum
+        var bestError = Float.infinity
+        for shift in minimum...480 {
+            var error: Float = 0
+            for i in stride(from: 48, to: 48 + overlap, by: 4) {
+                let difference = samples[i] - samples[i + shift]
+                error += difference * difference
+                if error >= bestError { break }
             }
-            let boosted = max(-1.0, min(1.0, s * gain))
-            storage[writeIndex] = boosted
-            writeIndex = (writeIndex + 1) % capacity
-            count += 1
+            if error < bestError {
+                best = shift
+                bestError = error
+                if error == 0 { break }
+            }
         }
-        if count > highWaterMark {
-            let drop = count - trimTarget
-            readIndex = (readIndex + drop) % capacity
-            count = trimTarget
-            trimmedSamplesTotal += drop
+        return best
+    }
+
+    func push(_ samples: UnsafeBufferPointer<Float>, sequence: UInt32? = nil) -> Float {
+        // 在 BLE 队列上先看完整帧的峰值，整帧降增益，避免逐样本硬削波。
+        var rawPeak: Float = 0
+        for sample in samples where sample.isFinite {
+            rawPeak = max(rawPeak, abs(sample))
+        }
+        let ceiling = rawPeak > 0 ? min(Self.maxGain, 0.95 / rawPeak) : Self.maxGain
+        os_unfair_lock_lock(&lock)
+        var shift = 0
+        if count > Self.catchUpThreshold && samples.count == 960 {
+            let excess = count - Self.catchUpThreshold
+            os_unfair_lock_unlock(&lock)
+            shift = Self.bestOverlapShift(samples, excess: excess)
+            os_unfair_lock_lock(&lock)
+            stats.shortened += shift
+        }
+        if let sequence { stats.observe(sequence) }
+        for i in 0..<(samples.count - shift) {
+            var s = samples[i]
+            if shift > 0 && i >= 48 {
+                let later = samples[i + shift]
+                let mix = Float(i - 48) / Float(Self.overlap)
+                s = mix < 1 ? s + (later - s) * mix : later
+            }
+            if count == Self.capacity {
+                // 只淘汰溢出的旧样本，保留其余语音。
+                readIndex = (readIndex + 1) % Self.capacity
+                count -= 1
+                stats.trimmed += 1
+            }
+            // 峰值过后用最多 250 ms 平滑恢复，避免音量逐帧跳变。
+            gain = min(ceiling, gain + Self.releaseStep)
+            storage[writeIndex] = s.isFinite ? s * gain : 0
+            writeIndex = (writeIndex + 1) % Self.capacity
+            count += 1
         }
         os_unfair_lock_unlock(&lock)
         return rawPeak
@@ -87,10 +159,10 @@ final class AudioRingBuffer {
         if let firstData = abl[0].mData?.assumingMemoryBound(to: Float.self) {
             for i in 0..<available {
                 firstData[i] = storage[readIndex]
-                readIndex = (readIndex + 1) % capacity
+                readIndex = (readIndex + 1) % Self.capacity
             }
             count -= available
-            pulledNonZeroSamples += available
+            stats.pulled += available
             os_unfair_lock_unlock(&lock)
 
             if available < frameCount {
@@ -256,7 +328,7 @@ final class AudioBridge {
     }
 
     private func rebuildAndStart() throws {
-        stopInternal(logStop: false)
+        stopInternal(rebuilding: true)
 
         guard let found = Self.findOutputDevice(named: targetName) else {
             throw NSError(domain: "BeanMic.AudioBridge", code: 1,
@@ -366,10 +438,10 @@ final class AudioBridge {
     }
 
     func stop() {
-        stopInternal(logStop: true)
+        stopInternal(rebuilding: false)
     }
 
-    private func stopInternal(logStop: Bool) {
+    private func stopInternal(rebuilding: Bool) {
         if let au = audioUnit {
             AudioOutputUnitStop(au)
             AudioUnitUninitialize(au)
@@ -377,8 +449,8 @@ final class AudioBridge {
             audioUnit = nil
         }
         runningFlag = false
-        ring.clear()
-        if logStop {
+        ring.clear(preservingStats: rebuilding)
+        if !rebuilding {
             Log.write("HAL 音频桥接已停止")
         }
     }
@@ -387,19 +459,15 @@ final class AudioBridge {
         ring.clear()
     }
 
-    func consumePulledCount() -> Int {
-        ring.consumeStats().pulled
+    func snapshot() -> AudioStreamStats {
+        ring.snapshot()
     }
 
-    func consumeStats() -> (pulled: Int, trimmed: Int, bufferedMs: Double) {
-        ring.consumeStats()
-    }
-
-    @discardableResult
-    func feed(_ pcm: AVAudioPCMBuffer, gain: Float = 2.0) -> Float {
-        guard let ch = pcm.floatChannelData?[0] else { return 0 }
-        let frames = Int(pcm.frameLength)
-        guard frames > 0 else { return 0 }
-        return ring.push(UnsafeBufferPointer(start: ch, count: frames), gain: gain)
+    func feed(_ pcm: AVAudioPCMBuffer?, sequence: UInt32) -> Float? {
+        guard let pcm, pcm.frameLength > 0, let ch = pcm.floatChannelData?[0] else {
+            ring.noteDecodeFailure(sequence: sequence)
+            return nil
+        }
+        return ring.push(UnsafeBufferPointer(start: ch, count: Int(pcm.frameLength)), sequence: sequence)
     }
 }
