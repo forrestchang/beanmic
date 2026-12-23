@@ -63,6 +63,7 @@ struct PairingKey: Equatable {
 }
 
 enum FollowPacket: Equatable {
+    case turn(TurnPacket)
     case heartbeat
     case activity(UInt32) // milliseconds idle, .max if locked or unavailable
     case start, stop
@@ -74,6 +75,7 @@ enum FollowPacket: Equatable {
     var wire: Data {
         var body: Data
         switch self {
+        case .turn(let t): body = t.body
         case .heartbeat: body = Data([1])
         case .activity(let value): body = Data([2]) + withUnsafeBytes(of: value.bigEndian) { Data($0) }
         case .start: body = Data([3])
@@ -92,7 +94,9 @@ enum FollowPacket: Equatable {
         case (.receiver, 3, 1): self = .start
         case (.receiver, 4, 1): self = .stop
         case (.receiver, 5, 2...Self.maxPayload): self = .opus(Data(payload.dropFirst()))
-        default: return nil
+        default:
+            guard let turn = TurnPacket(payload, role: role) else { return nil }
+            self = .turn(turn)
         }
     }
 }

@@ -107,15 +107,17 @@ struct WeTypeShortcut {
             Log.write("已有修饰键按下或无法创建事件源，跳过微信快捷键")
             return false
         }
-        let chord = events(source: source, base: base)
-        guard chord.count == 4 else { return false }
+        let trigger = InternalTrigger.current
+        let chord = trigger.events(source: source, base: base)
+        guard chord.count == (trigger == .legacy ? 4 : 6) else { return false }
         queue.async {
-            for (event, delay) in zip(chord, [0.0, 0.025, 0.075, 0.025]) {
+            let delays = trigger == .legacy ? [0.0, 0.025, 0.075, 0.025] : Array(repeating: 0.035, count: 6)
+            for (event, delay) in zip(chord, delays) {
                 if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                 event.timestamp = DispatchTime.now().uptimeNanoseconds
                 event.post(tap: .cghidEventTap)
             }
-            Log.write("已发送微信语音快捷键：左 ⌥ + 左 ⌘")
+            Log.write("已发送微信语音快捷键：\(trigger.title)")
         }
         return true
     }

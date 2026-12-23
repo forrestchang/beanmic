@@ -113,7 +113,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 statusTitle = "音频流中断，正在自动恢复…"
             case (_, .streaming):
                 if let follow = controller.follow {
-                    statusTitle = follow.target == .idle ? "录音豆收音中 · 等待下一次听写" : follow.status
+                    if follow.handoffPending { statusTitle = follow.status }
+                    else if let turns = follow.turns, !follow.direct, follow.connected && !turns.compatible {
+                        statusTitle = "录音豆录音中 · " + turns.peerStatus
+                    } else {
+                        statusTitle = follow.target == .idle ? "录音豆收音中 · 等待下一次听写" : follow.status
+                    }
                 } else {
                     statusTitle = "正在收音 · BlackHole 2ch"
                 }
@@ -126,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case let (.failed(msg), _):
                 statusTitle = "连接失败：\(msg.prefix(36))"
             case (.idle, _):
-                statusTitle = "初始化中…"
+                statusTitle = controller.follow?.hostReleased == true ? "已让出录音豆 · 等待交还" : "初始化中…"
             }
         }
         let statusEntry = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
@@ -226,7 +231,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         followItem.submenu = roles
         menu.addItem(followItem)
 
-        let shortcutItem = NSMenuItem(title: "按钮绑定：\(controller.shortcutMode.label)", action: nil, keyEquivalent: "")
+        if controller.shortcutMode == .weType {
+            let current = InternalTrigger.current
+            let entry = menu.addItem(withTitle: "微信内部键：" + current.title, action: nil, keyEquivalent: "")
+            let choices = NSMenu()
+            for key in InternalTrigger.allCases {
+                let item = choices.addItem(withTitle: key.title, action: #selector(selectTrigger(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = Int(key.rawValue)
+                item.state = current == key ? .on : .off
+            }
+            entry.submenu = choices
+            let details = NSMenu()
+            let diagnostic = menu.addItem(withTitle: "听写状态 · 左 ⌥ + 左 ⌘", action: nil, keyEquivalent: "")
+            diagnostic.submenu = details
+            var lines = [
+                "角色：" + label,
+                "主机与接收端：" + (controller.follow?.connected == true ? "已连接" : "未连接"),
+                "统一接管：" + (current != .legacy && controller.tapEnabled ? "开启" : "关闭"),
+                "微信麦克风：" + (WeTypeShortcut.isListening.map { $0 ? "使用中" : "空闲" } ?? "状态未知"),
+                "本机录音豆：" + (controller.receiverOnly ? "由主机管理" : isStreaming ? "录音中" : "未开流"),
+                "BlackHole：" + (controller.bridgeReady ? "就绪" : "不可用")
+            ]
+            if let turns = controller.follow?.turns {
+                lines += ["对端：" + turns.peerStatus, "预计目标：" + turns.expected,
+                          "实际目标：" + (turns.owner?.title ?? "无") + " · " + turns.phase.rawValue,
+                          "上次执行：" + (turns.last?.title ?? "无"), turns.lastEvent]
+            }
+            for line in lines { details.addItem(withTitle: line, action: nil, keyEquivalent: "") }
+        }
+
+        let binding = controller.follow?.turns == nil ? controller.shortcutMode.label : "统一听写"
+        let shortcutItem = NSMenuItem(title: "按钮绑定：\(binding)", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         for mode in ShortcutMode.allCases {
             let item = NSMenuItem(title: mode.label, action: #selector(selectShortcut(_:)), keyEquivalent: "")
@@ -265,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let reconnectItem = NSMenuItem(title: "重新连接", action: #selector(reconnect), keyEquivalent: "r")
         reconnectItem.target = self
-        if !controller.receiverOnly { menu.addItem(reconnectItem) }
+        if !controller.receiverOnly && controller.follow?.hostReleased != true { menu.addItem(reconnectItem) }
 
         let logItem = NSMenuItem(title: "查看日志", action: #selector(openLog), keyEquivalent: "l")
         logItem.target = self
@@ -317,6 +353,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permTimer = nil
         controller.stop()
         controller = BeanController(config: config)
+        startController()
+    }
+
+    @objc private func selectTrigger(_ sender: NSMenuItem) {
+        guard let n = sender.representedObject as? Int, let key = InternalTrigger(rawValue: UInt8(n)),
+              key != InternalTrigger.current, canChangeRole(), WeTypeShortcut.isListening == false else { return }
+        let alert = NSAlert()
+        alert.messageText = "微信输入法已设置为「" + key.title + "」？"
+        alert.informativeText = "请先在微信输入法的语音输入设置中录入同一组左侧按键。统一接管时两台 Mac 必须用不同的内部键。兼容模式需恢复左 ⌥ + 左 ⌘。"
+        alert.addButton(withTitle: "已设置，切换")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn, canChangeRole() else { return }
+        UserDefaults.standard.set(n, forKey: InternalTrigger.preference)
+        controller.stop()
+        controller = BeanController()
         startController()
     }
 

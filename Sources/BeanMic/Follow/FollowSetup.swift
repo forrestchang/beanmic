@@ -63,15 +63,24 @@ enum FollowSetup {
         return FollowConfig(role: role, key: key)
     }
 
-    static func confirmFirstRecorder(name: String, id: UUID) -> Bool {
+    static func confirmRecorder(_ choices: [(id: UUID, name: String, rssi: Int)], replacing: Bool) -> UUID? {
+        guard !choices.isEmpty else { return nil }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "首次蓝牙直连，确认是你的录音豆？"
-        let device = name.isEmpty ? "soundcore Work" : name
-        alert.informativeText = "发现 \(device)（本机标识末六位 \(id.uuidString.suffix(6))）。请确认附近只有自己的录音豆处于唤醒状态。连接成功后将记住这颗设备，之后自动接管。"
-        alert.addButton(withTitle: "连接并记住")
+        alert.messageText = replacing ? "上次的蓝牙标识已找不到，请确认录音豆" : "首次蓝牙直连，请确认录音豆"
+        alert.informativeText = "只选择你能确认的设备。信号强度仅供参考。如无法确定，请取消，稍后点「重新连接」。连接成功后才会更新本机记录。"
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 350, height: 26))
+        if choices.count > 1 { picker.addItem(withTitle: "请选择自己的录音豆…") }
+        for (index, item) in choices.enumerated() {
+            let name = item.name.isEmpty ? "soundcore Work" : item.name
+            picker.addItem(withTitle: "\(index+1). \(name) · …\(item.id.uuidString.suffix(6)) · \(item.rssi) dBm")
+            picker.lastItem?.representedObject = item.id
+        }
+        alert.accessoryView = picker
+        alert.addButton(withTitle: "连接并记住").keyEquivalent = ""
         alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return picker.selectedItem?.representedObject as? UUID
     }
 
     static func show(_ key: PairingKey) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AppKit
+import Carbon
 import AVFoundation
 import OpenBeanKit
 
@@ -41,6 +42,15 @@ final class FollowSession {
     var onBluetoothChange: ((Bool) -> Void)?
     var bluetoothBusy: () -> Bool = { false }
     private var handoff = SmartStandalone()
+    private var hostHandoff = HostHandoff()
+    private lazy var hostLAN = HostLAN()
+    var handoffPending: Bool { !connected && hostHandoff.pending }
+    var canYieldBluetooth: () -> Bool = { true }
+    var hostReleased: Bool { hostHandoff.released }
+    private var turnTimer: DispatchSourceTimer?
+    private(set) var turns: DictationCoordinator?
+    private var lastFocus: (TimeInterval, Bool)?
+    var tapReady: () -> Bool = { true }
     private var sleeping = false
     private var releasedForSleep = false
     var direct: Bool { handoff.direct }
@@ -55,6 +65,8 @@ final class FollowSession {
     }
 
     var status: String {
+        if hostReleased { return connected ? "等待接收端结束录音并交还" : "本机离线 · 等待网络恢复" }
+        if handoffPending { return "主机局域网已断开 · 等待让出录音豆" }
         if receiving { return "正在接收 · BlackHole 2ch" }
         switch target {
         case .remote: return "正在转发到接收端"
@@ -63,6 +75,7 @@ final class FollowSession {
         case .idle: break
         }
         if direct { return directStatus }
+        if connected, let turns, !turns.compatible { return turns.peerStatus }
         guard connected else {
             if smart { return "智能独立 · 等待主机或转为直连" }
             return network.status
@@ -89,7 +102,7 @@ final class FollowSession {
           canTrigger: @escaping () -> Bool = {
               HotkeyManager.isAccessibilityTrusted &&
                   !NSRunningApplication.runningApplications(withBundleIdentifier: "com.tencent.inputmethod.wetype").isEmpty
-          }, weType: WeTypeShortcut = WeTypeShortcut()) {
+          }, weType: WeTypeShortcut = WeTypeShortcut(), preset: InternalTrigger = .legacy) {
         guard let key = config.key, config.role != .standalone else { return nil }
         self.readIdle = readIdle
         self.canTrigger = canTrigger
@@ -97,21 +110,76 @@ final class FollowSession {
         self.audio = audio
         self.config = config
         network = FollowLink(role: config.role, key: key)
+        if preset != .legacy {
+            let coordinator = DictationCoordinator(role: config.role, preset: preset, local: { [weak self] in
+                self?.presence() ?? Presence(idle: .max, click: .max, focus: false, ready: false, listening: false)
+            })
+            turns = coordinator
+            coordinator.deferStart = { [weak self] in self?.handoffPending == true }
+            coordinator.route = { [weak self] in self?.assign($0) ?? false }
+            coordinator.send = { [weak self] in self?.network.send(.turn($0)) }
+            coordinator.changed = { [weak self] in self?.onChange?() }
+        }
+    }
+
+    private func presence() -> Presence {
+        if lastFocus == nil || now - (lastFocus?.0 ?? 0) > 0.18 {
+            lastFocus = (now, Presence.editableFocus())
+        }
+        let idle = readIdle()
+        let listening = WeTypeShortcut.isListening
+        let ready = !sleeping && idle != .max && !IsSecureEventInputEnabled() && tapReady() &&
+            audio.isRunning && canTrigger() && listening != nil
+        return Presence(idle: idle, click: Presence.clickAge, focus: lastFocus?.1 == true,
+                        ready: ready, listening: listening == true)
+    }
+
+    private func assign(_ owner: Owner?) -> Bool {
+        if config.role == .receiver && !direct {
+            if owner == .receiver {
+                guard activity != .max, let fresh = try? OpusDecoder() else { return false }
+                decoder = fresh
+            } else { decoder = nil }
+        } else {
+            // The coordinator keeps the receiver identity in direct mode.
+            // Resolve its physical output before checking the network path.
+            let destination: Owner? = direct && owner == .receiver ? .host : owner
+            guard destination == nil || (sourceOpen && (destination != .receiver || connected)) else { return false }
+            router.assign(destination)
+        }
+        audio.clearBuffer()
+        onChange?()
+        return true
     }
 
     func start() {
         network.activity = { [weak self] in self?.activity ?? .max }
+        if let turns {
+            let poll = DispatchSource.makeTimerSource(queue: .main)
+            poll.schedule(deadline: .now(), repeating: .milliseconds(65), leeway: .milliseconds(5))
+            poll.setEventHandler { [weak self, weak turns] in
+                guard let self, let turns, !self.sleeping else { return }
+                if self.connected { turns.connect(supported: self.network.supportsTurns) }
+                turns.tick()
+            }
+            turnTimer = poll
+            poll.resume()
+        }
         network.onPacket = { [weak self] packet in self?.process(packet) }
         network.onChange = { [weak self] in
             guard let self else { return }
+            if self.connected { self.turns?.connect(supported: self.network.supportsTurns) }
             self.handoff.observe(connected: self.connected, now: self.now)
             self.onChange?()
         }
         network.onDisconnect = { [weak self] in
             guard let self else { return }
+            if self.target == .remote { self.preserveRecording = true }
+            if self.config.role == .host { self.hostHandoff.disconnect(now: self.now) }
+            self.turns?.disconnect()
+            if self.config.role == .host { self.checkHandoff() }
             self.manualReceiverActive = false
             self.handoff.observe(connected: false, now: self.now)
-            if self.target == .remote { self.preserveRecording = true }
             self.routeRevision += 1
             self.router.disconnected()
             self.finishReceiving()
@@ -147,14 +215,55 @@ final class FollowSession {
         }
     }
 
+    private func reportReceiverMode() {
+        guard config.role == .receiver, network.supportsHandoff, turns?.compatible == true else { return }
+        let mode: ReceiverMode = direct ? .direct : (smart ? .smart : .networkOnly)
+        network.send(.turn(.bluetooth(mode)))
+    }
+
     private func checkHandoff() {
-        guard smart, !sleeping else { return }
-        let busy = receiving || bluetoothBusy() || target == .local
+        guard !sleeping else { return }
+        if config.role == .host, turns != nil {
+            // A live authenticated connection always takes precedence. Only poll
+            // system interfaces around a potential handoff, never on audio frames.
+            guard hostHandoff.needsObservation else { return }
+            if connected { checkHostHandoff(networkAvailable: true, at: now) }
+            else if let available = hostLAN.available() {
+                checkHostHandoff(networkAvailable: available, at: now)
+            }
+            return
+        }
+        guard smart else { return }
+        let busy = receiving || bluetoothBusy() || target == .local || turns?.busy == true
         guard let enable = handoff.update(connected: connected, unlocked: readIdle() != .max,
                                           busy: busy, now: now) else { return }
         // Request BLE cancellation before the next activity report can
         // make this receiver a network target again.
         if !enable { router.end() }
+        turns?.setDirect(enable)
+        onBluetoothChange?(enable)
+        reportReceiverMode()
+        onChange?()
+    }
+
+    func checkHostHandoff(networkAvailable: Bool, at time: TimeInterval) {
+        guard config.role == .host, !sleeping else { return }
+        let mayRelease = !connected && !networkAvailable && !hostReleased
+        let blocked = turns?.busy == true || (mayRelease && !canYieldBluetooth())
+        let wasPending = hostHandoff.pending
+        let command = hostHandoff.update(connected: connected, networkAvailable: networkAvailable,
+                                         busy: blocked, now: time)
+        if !wasPending && hostHandoff.pending {
+            Log.write("主机局域网已断开，等待空闲后让出蓝牙")
+        }
+        guard let enable = command else { return }
+        if !enable {
+            // Detach only the BLE stream. No recorder stop or file commands.
+            detachBluetooth()
+            router.end()
+            audio.clearBuffer()
+        }
+        Log.write(enable ? "主机恢复蓝牙连接" : "主机网络离线，释放蓝牙供智能独立使用")
         onBluetoothChange?(enable)
         onChange?()
     }
@@ -165,10 +274,11 @@ final class FollowSession {
         interruptLocal()
         network.stop()
         // Release an idle recorder before sleep, even if macOS keeps BLE alive.
-        guard (config.role == .host || direct), !bluetoothBusy() else { return }
+        guard !hostReleased, (config.role == .host || direct), !bluetoothBusy() else { return }
         releasedForSleep = config.role == .host
         if direct {
             handoff = SmartStandalone()
+            turns?.setDirect(false)
             router.end()
         }
         onBluetoothChange?(false)
@@ -187,6 +297,9 @@ final class FollowSession {
     }
 
     func stop() {
+        turnTimer?.cancel()
+        turnTimer = nil
+        turns?.interrupt()
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers = []
         tick?.cancel()
@@ -200,6 +313,12 @@ final class FollowSession {
         sourceOpen = true
         preserveRecording = false
         router.end()
+        if let turns {
+            turns.sourceOpen = true
+            turns.request(hardware: true)
+            onChange?()
+            return
+        }
         router.begin(local: readIdle(), now: now)
         if target == .remote { network.send(.start) }
         onChange?()
@@ -208,6 +327,7 @@ final class FollowSession {
     func restoreAudio() {
         guard !sourceOpen else { return } // watchdog restart keeps the current route
         sourceOpen = true
+        turns?.sourceOpen = true
         preserveRecording = true
         router.restoreAudio(unlocked: !sleeping && readIdle() != .max)
         onChange?()
@@ -277,6 +397,16 @@ final class FollowSession {
 
     func listeningChanged(_ active: Bool, manual: Bool) {
         guard !sleeping else { return }
+        if let turns {
+            Log.write(active ? "微信麦克风开启" : "微信麦克风关闭")
+            turns.tick()
+            if active && !turns.busy && target == .idle && sourceOpen && config.role == .host && !prefersRemote {
+                localListening = true
+                recoverWaitingInput()
+                localListening = false
+            }
+            return
+        }
         if config.role == .receiver && !direct {
             guard receiving || manual || manualReceiverActive else { return }
             manualReceiverActive = active && manual
@@ -307,23 +437,28 @@ final class FollowSession {
     }
 
     func end() {
+        turns?.sourceOpen = false
+        turns?.finish()
         sourceOpen = false
         localListening = false
         routeRevision += 1
-        if target == .remote { network.send(.stop) }
+        if turns == nil && target == .remote { network.send(.stop) }
         router.end()
         onChange?()
     }
 
     func interruptStream() {
+        turns?.interrupt()
         preserveRecording = true
         routeRevision += 1
-        if target == .remote { network.send(.stop) }
+        if turns == nil && target == .remote { network.send(.stop) }
         router.interrupt()
         onChange?()
     }
 
     func detachBluetooth() {
+        turns?.sourceOpen = false
+        turns?.interrupt()
         sourceOpen = false
         localListening = false
         if target == .local { end() }
@@ -331,6 +466,11 @@ final class FollowSession {
     }
 
     private func interruptLocal() {
+        if let turns, turns.busy && (target == .local || receiving || sleeping) {
+            preserveRecording = true
+            turns.interrupt()
+            router.interrupt()
+        }
         localListening = false
         manualReceiverActive = false
         if receiving {
@@ -348,14 +488,26 @@ final class FollowSession {
 
     private func process(_ packet: FollowPacket) {
         switch packet {
+        case .turn(let message):
+            if let turns {
+                turns.connect(supported: network.supportsTurns)
+                turns.packet(message)
+                if case .hello = message { reportReceiverMode() }
+                if case .bluetooth(let mode) = message, turns.compatible {
+                    hostHandoff.report(mode)
+                    Log.write("接收端蓝牙模式：\(mode)")
+                }
+            } else if case .hello = message, config.role == .host { network.send(.turn(.hello(0))) }
         case .activity(let idle):
             router.report(idle, now: now)
             if idle == .max && target == .remote { interruptStream() }
             refreshStatus()
         case .dictation(let active):
+            guard turns == nil else { return }
             if active { routeRemote() }
             else { pauseRemote() }
         case .start:
+            guard turns == nil else { network.send(.activity(.max)); return }
             guard activity != .max, decoder == nil, let newDecoder = try? OpusDecoder() else {
                 network.send(.activity(.max))
                 return
@@ -371,6 +523,7 @@ final class FollowSession {
             guard let decoder, let pcm = try? decoder.decode(Array(data)) else { return }
             _ = audio.feed(pcm, gain: 2.0)
         case .stop:
+            guard turns == nil else { return }
             guard decoder != nil else { return }
             decoder = nil
             finishing = true

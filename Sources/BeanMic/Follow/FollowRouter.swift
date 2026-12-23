@@ -36,6 +36,14 @@ struct FollowRouter {
         target = unlocked ? .local : .interrupted
     }
 
+    mutating func assign(_ owner: Owner?) {
+        switch owner {
+        case .host: target = .local
+        case .receiver: target = .remote
+        case nil: target = .idle
+        }
+    }
+
     mutating func disconnected() {
         remoteSample = nil
         if target == .remote { target = .interrupted }

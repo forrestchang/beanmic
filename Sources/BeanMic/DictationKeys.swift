@@ -41,6 +41,10 @@ struct DictationGesture {
             swallowed = key
             return .commit
         }
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            if !left.isEmpty { dirty = true }
+            return .pass
+        }
         guard type == .flagsChanged else { return .pass }
         guard key == Self.option || key == Self.command else {
             if mods.isEmpty {
@@ -97,6 +101,10 @@ struct DictationStart {
 
 @MainActor
 final class DictationKeys {
+    var unifiedRequest: (() -> Void)?
+    var unifiedCommit: (() -> Void)?
+    var remoteListening: () -> Bool = { false }
+    var enabled: Bool { tap != nil }
     var preferRemote: () -> Bool = { false }
     var onRemoteShortcut: () -> Void = {}
     var onListening: (Bool, Bool) -> Void = { _, _ in }
@@ -110,7 +118,7 @@ final class DictationKeys {
 
     func start() {
         guard tap == nil else { return }
-        let mask = [CGEventType.flagsChanged, .keyDown, .keyUp].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        let mask = [CGEventType.flagsChanged, .keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         guard let port = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap,
             options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, context in
                 let owner = Unmanaged<DictationKeys>.fromOpaque(context!).takeUnretainedValue()
@@ -156,20 +164,36 @@ final class DictationKeys {
             return false
         }
         guard event.getIntegerValueField(.eventSourceUserData) != HotkeyManager.syntheticTag else { return false }
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            _ = gesture.handle(type, key: 0, flags: event.flags, repeatKey: false, listening: false, preferRemote: { false })
+            return false
+        }
         let key = CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let unified = unifiedRequest != nil
+        let remoteSpace = unified && key == CGKeyCode(kVK_Space) && remoteListening()
         let action = gesture.handle(type, key: key, flags: event.flags,
             repeatKey: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
-            listening: listening && now - lastSample < 0.25, preferRemote: preferRemote)
+            listening: (remoteSpace || (listening && now - lastSample < 0.25)) && !IsSecureEventInputEnabled(),
+            preferRemote: unified ? { false } : preferRemote)
         switch action {
         case .pass: return false
         case .suppress: return true
         case .local:
+            if let unifiedRequest {
+                if !IsSecureEventInputEnabled() { DispatchQueue.main.async { unifiedRequest() } }
+                return false
+            }
             detection.shortcut(now: now)
             return false
         case .remote:
             onRemoteShortcut()
             return false
         case .commit:
+            if let unifiedCommit {
+                DispatchQueue.main.async { unifiedCommit() }
+                DispatchQueue.main.asyncAfter(deadline: .now()+0.75) { [weak self] in self?.gesture.ended() }
+                return true
+            }
             // Never toggle a closed IME back on. Do Core Audio work outside the HID callback.
             let flags = event.flags
             DispatchQueue.main.async { [weak self] in

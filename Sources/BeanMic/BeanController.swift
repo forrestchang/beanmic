@@ -97,12 +97,13 @@ final class BeanController {
     // Keep the network session alive across independent Bluetooth lifetimes.
     private var link: Link?
     private var pendingCleanup = 0
-    private var approvedRecorder: UUID?
     private var stopped = true
     private var streamGeneration = 0
     let follow: FollowSession?
     var receiverOnly: Bool { follow?.config.role == .receiver && follow?.direct != true }
-    var busy: Bool { streamPhase != .idle || follow?.receiving == true }
+    var busy: Bool { streamPhase != .idle || follow?.receiving == true || follow?.turns?.busy == true }
+    var tapEnabled: Bool { dictationKeys.enabled }
+    var bridgeReady: Bool { audio.isRunning }
     private var session: D3200Session?
     private let audio = AudioBridge(targetName: "BlackHole 2ch")
     private let hotkey = HotkeyManager()
@@ -128,7 +129,7 @@ final class BeanController {
     private let lastDeviceURL = Log.dir.appendingPathComponent("last-device.txt")
 
     init(config: FollowConfig = .load()) {
-        follow = FollowSession(config: config, audio: audio)
+        follow = FollowSession(config: config, audio: audio, preset: InternalTrigger.current)
         let savedMode = UserDefaults.standard.string(forKey: "shortcutMode")
         shortcutMode = follow == nil ? (savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none) : .weType
         if UserDefaults.standard.object(forKey: "syncKeyboardFn") == nil {
@@ -156,9 +157,28 @@ final class BeanController {
             guard let self else { return false }
             return self.busy || self.pendingCleanup > 0
         }
+        follow?.canYieldBluetooth = { [weak self] in
+            guard let self else { return false }
+            return self.pendingCleanup == 0 && self.streamPhase != .startingByKeyboard &&
+                self.streamPhase != .stopping && WeTypeShortcut.isListening == false
+        }
         follow?.onBluetoothChange = { [weak self] enabled in
             guard let self, !self.stopped else { return }
             if enabled { self.startBluetooth() } else { self.releaseBluetooth() }
+        }
+        follow?.tapReady = { [weak self] in self?.tapEnabled == true }
+        if let turns = follow?.turns {
+            dictationKeys.unifiedRequest = { [weak turns] in turns?.request() }
+            dictationKeys.remoteListening = { [weak turns] in turns?.remoteActive == true }
+            dictationKeys.unifiedCommit = { [weak turns] in
+                if turns?.owner != nil { turns?.space() }
+                else if WeTypeShortcut.isListening == true { _ = WeTypeShortcut.commit(plainKeyFlags: []) }
+            }
+        } else if follow == nil && InternalTrigger.current != .legacy {
+            dictationKeys.unifiedRequest = { [weak self] in
+                guard let self, self.stream != nil, MacActivity.unlocked else { return }
+                _ = WeTypeShortcut.commit(plainKeyFlags: [])
+            }
         }
         dictationKeys.preferRemote = { [weak self] in self?.follow?.prefersRemote == true }
         dictationKeys.onRemoteShortcut = { [weak self] in self?.follow?.remoteShortcut() }
@@ -248,7 +268,8 @@ final class BeanController {
 
     func testShortcut() {
         Log.write("用户触发快捷键测试：\(shortcutMode.rawValue)")
-        hotkey.trigger(shortcutMode)
+        if let turns = follow?.turns { turns.request() }
+        else { hotkey.trigger(shortcutMode) }
     }
 
     func refreshPermissions() {
@@ -384,36 +405,31 @@ final class BeanController {
             let matches = found.filter { $0.serviceMatch }
             let chosen: Discovered?
             if direct {
-                let selected = DirectRecorder.select(known: known, candidates: matches.map { $0.peripheral.identifier })
-                chosen = matches.first { $0.peripheral.identifier == selected }
-                if chosen == nil && !matches.isEmpty {
-                    throw LinkError.missing(known == nil ? "附近有多个录音豆，请只唤醒自己的设备" : "等待上次连接的录音豆")
+                guard follow?.connected == false, MacActivity.unlocked else {
+                    throw LinkError.missing("等待独立连接")
                 }
+                let ids = matches.map { $0.peripheral.identifier }
+                let selected = DirectRecorder.select(known: known, candidates: ids) {
+                    FollowSetup.confirmRecorder(matches.map {
+                        ($0.peripheral.identifier, $0.name, $0.rssi)
+                    }, replacing: known != nil)
+                }
+                // The modal dialog runs a nested event loop. A host may have
+                // returned, or this connection attempt may have been retired.
+                try Task.checkCancellation()
+                guard follow?.connected == false, MacActivity.unlocked, self.link === link else {
+                    throw LinkError.missing("等待独立连接")
+                }
+                if selected == nil && !matches.isEmpty {
+                    connectionState = .failed("未确认录音豆，点「重新连接」重试")
+                    throw CancellationError()
+                }
+                chosen = matches.first { $0.peripheral.identifier == selected }
             } else {
                 chosen = matches.first ?? found.first
             }
             guard let chosen else {
                 throw LinkError.missing("未发现录音豆（请确认录音豆不在充电盒里或按一下机身按键唤醒）")
-            }
-            if direct {
-                // An unattended first scan may find a stranger's recorder. Ask once
-                // before reading its audio or enabling any temporary-file cleanup.
-                guard follow?.connected == false, MacActivity.unlocked else {
-                    throw LinkError.missing("等待独立连接")
-                }
-                let id = chosen.peripheral.identifier
-                if known == nil && approvedRecorder != id {
-                    let approved = FollowSetup.confirmFirstRecorder(name: chosen.name, id: id)
-                    try Task.checkCancellation()
-                    guard approved else {
-                        connectionState = .failed("未确认录音豆，点「重新连接」重试")
-                        throw CancellationError()
-                    }
-                    approvedRecorder = id
-                    guard follow?.connected == false, MacActivity.unlocked else {
-                        throw LinkError.missing("等待独立连接")
-                    }
-                }
             }
             if !chosen.name.isEmpty { deviceName = chosen.name }
             target = chosen.peripheral
@@ -717,7 +733,7 @@ final class BeanController {
             streamPhase = .streaming(fileId: fileId, byKeyboard: byKeyboard)
             // 断线续接和看门狗重启只恢复音频，不能再次切换听写。
             if freshStart && shortcutMode == .weType {
-                if follow == nil || follow?.target == .local { weType.start() }
+                if follow == nil || (follow?.turns == nil && follow?.target == .local) { weType.start() }
             } else if fromButton {
                 hotkey.trigger(shortcutMode)
             }
