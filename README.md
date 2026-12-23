@@ -12,6 +12,8 @@ Apple Silicon and T2 MacBooks physically disconnect the built-in microphone when
 
 ## Features
 
+- **[Auto Follow for two Macs](#auto-follow-for-two-macs)** routes each dictation to one Mac, including when you share a keyboard through Universal Control.
+
 - **48 kHz live virtual microphone**: Decrypts and decodes the D3200 BLE live audio stream via Apple AudioToolbox and routes it directly to `BlackHole 2ch`.
 - **Two usage modes**:
   - **Always-On Mic Mode (Recommended)**: Keep the recorder running continuously and trigger your voice input method with your regular keyboard shortcut (e.g., `fn`). Zero cold-start latency.
@@ -52,10 +54,29 @@ open ~/Applications/BeanMic.app
    - **Recommended**: Keep button binding set to **Mic Only** and use your normal keyboard hotkey (`fn`, etc.) in your voice input app for instant zero-latency dictation.
    - **Optional**: If you want the recorder's button to trigger a macOS shortcut (`fn`, `⌥ Space`, `⌃ Space`), select it in the menu bar and grant **Accessibility** permission.
 
-### WeType (微信输入法)
+### Auto Follow for two Macs
+
+Click a text field on either Mac and press the recorder button. Finish the sentence with **Space**, click a field on the other Mac and tap **Left Option + Left Command**. Each sentence stays on the Mac chosen at its start. **Space leaves the hardware recording running. Press the recorder button again to stop it.**
+
+1. Install the same build and BlackHole 2ch on both Macs. Coordinated dictation requires macOS 14.2 or later. Under **Auto Follow**, set up a **Host** near the recorder, then enter its pairing code on the **Receiver**. For one Mac, choose **Local Only**.
+2. Allow Local Network and Accessibility on both Macs, Bluetooth where the recorder connects directly, and microphone access for each input method. Set their input to BlackHole 2ch.
+3. Under **Shortcuts**, choose a different row on each Mac. Configure the input methods you use with the matching keys. Reserve Left Option + Left Command for BeanMic. Disable hold-to-talk in WeType and global voice activation in Doubao.
+
+| Mac | WeType toggle | Doubao hands-free |
+| --- | --- | --- |
+| Host | Left Control + Left Shift + 9 | Left Control + Left Shift + 7 |
+| Receiver | Left Control + Left Shift + 8 | Left Control + Left Shift + 6 |
+
+The host uses recent clicks, editable focus and activity timing to choose a Mac. This is a best estimate under Universal Control. Check **Dictation Status** if a rapid switch picks the wrong Mac. The chosen Mac uses its current keyboard input source. Unsupported sources such as ABC skip activation.
+
+The host connects to the recorder over Bluetooth. Bonjour discovers the paired Mac. The TLS connection carries control and activity data, the verified recorder serial when sync is enabled, and live Opus audio when the receiver is selected. Keep the pairing code private. Input methods handle speech recognition separately.
+
+**Smart Standalone** lets an unlocked receiver try Bluetooth directly after about six seconds without the host. The recorder must be available. The receiver hands it back when the connection is stable and recording, dictation and cleanup have finished. A receiver with its lid open can also use its built-in microphone when the recorder is off. Configure these options and serial sync under **Auto Follow**. See the [Chinese setup and test guide](docs/auto-follow.zh-CN.md).
+
+### WeType (single-Mac compatibility mode)
 
 1. In WeType's voice input settings, set **Start Voice Input** (启动语音输入) to **Left Option + Left Command** and select `BlackHole 2ch`. Enable global shortcuts if you want to start dictation while another input method is selected.
-2. In BeanMic's **Button Binding** menu, choose **左 ⌥ + 左 ⌘（微信输入法）** and grant BeanMic Accessibility permission.
+2. In BeanMic's **Button Binding** menu, choose **Left ⌥ + Left ⌘ (Dictation)** and grant BeanMic Accessibility permission.
 3. With the recorder connected and idle, focus a text field. Press the button once to start dictation and again to finish. WeType inserts the text. BeanMic never presses Return. The menu bar's start and stop controls work the same way.
 
 This mode disables keyboard `fn` sync. Reconnecting to an ongoing recording does not start a new dictation. On macOS 14.2 and later, BeanMic checks WeType's microphone activity to avoid toggling dictation twice. If the status is unavailable, use the recorder for both presses.
@@ -79,7 +100,7 @@ Newer auth-gated firmware (such as Feishu edition `05.00`) returns `0xFF` to `1A
 
 ## Known Limitations
 
-- The D3200 only streams live audio while recording; when stopped, `BlackHole 2ch` outputs silence.
+- The D3200 streams live audio only while recording. A receiver can use its built-in microphone for coordinated dictation while the D3200 is stopped.
 - Physical button press-to-stream has ~0.5–1 s hardware startup latency (why Always-On Mic Mode is recommended when working at your desk).
 - Avoid updating official recorder firmware prematurely — newer firmware may alter BLE handshake/auth frames.
 

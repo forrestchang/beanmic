@@ -35,6 +35,7 @@ final class BeanController {
     enum ConnectionState: Equatable {
         case idle
         case searching
+        case readingSerial(Int, Int)
         case connecting
         case ready
         case failed(String)
@@ -70,7 +71,7 @@ final class BeanController {
 
     var shortcutMode: ShortcutMode {
         didSet {
-            if oldValue == .weType && shortcutMode != .weType { weType.finish() }
+            if oldValue == .dictation && shortcutMode != .dictation { dictation.finish() }
             UserDefaults.standard.set(shortcutMode.rawValue, forKey: "shortcutMode")
             updateFnWatcher()
             onChange?()
@@ -94,11 +95,22 @@ final class BeanController {
 
     var onChange: (() -> Void)?
 
-    private let link = Link()
+    // Keep the network session alive across independent Bluetooth lifetimes.
+    private var link: Link?
+    private var pendingCleanup = 0
+    private var stopped = true
+    private var streamGeneration = 0
+    let follow: FollowSession?
+    var receiverOnly: Bool { follow?.config.role == .receiver && follow?.direct != true }
+    var busy: Bool { streamPhase != .idle || follow?.receiving == true || follow?.turns?.busy == true }
+    var tapEnabled: Bool { dictationKeys.enabled }
+    var bridgeReady: Bool { audio.isRunning }
     private var session: D3200Session?
     private let audio = AudioBridge(targetName: "BlackHole 2ch")
     private let hotkey = HotkeyManager()
-    private var weType = WeTypeShortcut()
+    private var dictation = DictationShortcut()
+    private let dictationKeys = DictationKeys()
+    private var attachedRecording = false
     private var stream: RealtimeStream?
     private var connectTask: Task<Void, Never>?
 
@@ -115,11 +127,44 @@ final class BeanController {
     private var streamRefusedCode: UInt8?
     private(set) var streamStalled: Bool = false { didSet { onChange?() } }
 
+    private var currentProbe: RecorderProbe?
+    private var currentPicker: RecorderPicker?
+    private var pendingChoice: RecorderIdentity?
+    private func cancelDiscovery() {
+        currentPicker?.dismiss()
+        currentPicker = nil
+        currentProbe?.link.retire()
+        currentProbe = nil
+        pendingChoice = nil
+    }
+
+    let recorders: RecorderPreferences
+    var pinnedSerial: String? { recorders.selected }
+
+    func toggleSerialSync() {
+        guard !busy, follow?.config.role == .receiver else { return }
+        let before = pinnedSerial
+        recorders.setSyncEnabled(!recorders.syncEnabled)
+        follow?.updateSerialSubscription()
+        if before != pinnedSerial { reconnectNow() }
+        onChange?()
+    }
+
+    func forgetRecorderIdentity() {
+        guard !busy else { return }
+        recorders.forgetLocal()
+        follow?.recorderChanged()
+        reconnectNow()
+        onChange?()
+    }
+
     private let lastDeviceURL = Log.dir.appendingPathComponent("last-device.txt")
 
-    init() {
+    init(config: FollowConfig = .load()) {
+        recorders = RecorderPreferences(config: config)
+        follow = FollowSession(config: config, audio: audio, preset: InternalTrigger.current)
         let savedMode = UserDefaults.standard.string(forKey: "shortcutMode")
-        shortcutMode = savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none
+        shortcutMode = follow == nil ? (savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none) : .dictation
         if UserDefaults.standard.object(forKey: "syncKeyboardFn") == nil {
             syncKeyboardFn = true
         } else {
@@ -137,32 +182,110 @@ final class BeanController {
     }
 
     func start() {
+        stopped = false
         setupAudioBridge()
-        updateFnWatcher()
-
-        link.sync {
-            link.logHandler = { Log.write("BLE: \($0)") }
-            link.onDisconnect = { [weak self] in
-                Task { @MainActor in self?.handleDisconnect() }
+        follow?.onChange = { [weak self] in self?.onChange?() }
+        follow?.onLocalInterrupt = { [weak self] in self?.dictation.finish() }
+        follow?.bluetoothBusy = { [weak self] in
+            guard let self else { return false }
+            return self.busy || self.pendingCleanup > 0
+        }
+        follow?.canYieldBluetooth = { [weak self] in
+            guard let self else { return false }
+            return self.pendingCleanup == 0 && self.streamPhase != .startingByKeyboard &&
+                self.streamPhase != .stopping && DictationProvider.allCases.allSatisfy { $0.isListening == false }
+        }
+        follow?.onBluetoothChange = { [weak self] enabled in
+            guard let self, !self.stopped else { return }
+            if enabled { self.startBluetooth() } else { self.releaseBluetooth() }
+        }
+        follow?.tapReady = { [weak self] in self?.tapEnabled == true }
+        if let turns = follow?.turns {
+            dictationKeys.unifiedRequest = { [weak turns] in turns?.request() }
+            dictationKeys.remoteListening = { [weak turns] in turns?.remoteActive == true }
+            dictationKeys.unifiedCommit = { [weak turns] in
+                if turns?.owner != nil { turns?.space() }
+                else if DictationShortcut.isListening == true { _ = DictationShortcut.commit(plainKeyFlags: []) }
+            }
+        } else if follow == nil && InternalTrigger.current != .legacy {
+            dictationKeys.unifiedRequest = { [weak self] in
+                guard let self, self.stream != nil, MacActivity.unlocked else { return }
+                _ = DictationShortcut.commit(plainKeyFlags: [], intent: .toggle)
             }
         }
+        dictationKeys.preferRemote = { [weak self] in self?.follow?.prefersRemote == true }
+        dictationKeys.onRemoteShortcut = { [weak self] in self?.follow?.remoteShortcut() }
+        dictationKeys.onListening = { [weak self] active, manual in
+            guard let self else { return }
+            if !active || (manual && self.stream != nil) { self.dictation.observeListening(active) }
+            self.follow?.listeningChanged(active, manual: manual)
+        }
+        updateFnWatcher()
+        follow?.recorderPreferences = recorders
+        follow?.start()
+        if !receiverOnly { startBluetooth() }
+    }
+
+    private func startBluetooth() {
+        guard link == nil, !stopped, !receiverOnly else { return }
+        let link = Link()
+        self.link = link
+        Log.write("开始本机蓝牙连接")
+        updateFnWatcher()
         startConnectLoop()
     }
 
-    func stop() {
-        watchdogTask?.cancel()
-        watchdogTask = nil
+    private func watchConnection(_ link: Link) {
+        link.sync {
+            link.logHandler = { Log.write("BLE: \($0)") }
+            link.onDisconnect = { [weak self, weak link] in
+                Task { @MainActor in
+                    guard let self, let link, self.link === link else { return }
+                    self.handleDisconnect()
+                }
+            }
+        }
+    }
+
+    private func releaseBluetooth() {
+        guard let link else { return }
+        self.link = nil
+        cancelDiscovery()
+        streamGeneration += 1
+        stopWatchdog()
         batteryPollTask?.cancel()
         batteryPollTask = nil
         hotkey.stopFnWatcher()
         connectTask?.cancel()
+        connectTask = nil
         stream?.stop()
         stream = nil
-        link.disconnect()
+        session = nil
+        link.retire()
+        notifiedFileIds.removeAll()
+        sessionStartedAt = nil
+        streamRefusedNote = nil
+        authStatusSummary = nil
+        battery = nil
+        caseBattery = nil
+        streamPhase = .idle
+        connectionState = .idle
+        Log.write("已释放本机蓝牙连接")
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        onChange = nil
+        dictationKeys.stop()
+        follow?.stop()
+        releaseBluetooth()
         audio.stop()
     }
 
     func reconnectNow() {
+        guard let link, !receiverOnly, !stopped else { return }
+        interruptFollow()
         Log.write("用户触发手动重连")
         stopWatchdog()
         batteryPollTask?.cancel()
@@ -175,7 +298,9 @@ final class BeanController {
         streamRefusedNote = nil
         authStatusSummary = nil
         session = nil
-        link.dropConnection()
+        cancelDiscovery()
+        link.retire()
+        self.link = Link()
         connectTask?.cancel()
         connectTask = nil
         startConnectLoop()
@@ -183,7 +308,8 @@ final class BeanController {
 
     func testShortcut() {
         Log.write("用户触发快捷键测试：\(shortcutMode.rawValue)")
-        hotkey.trigger(shortcutMode)
+        if let turns = follow?.turns { turns.request() }
+        else { hotkey.trigger(shortcutMode) }
     }
 
     func refreshPermissions() {
@@ -207,6 +333,11 @@ final class BeanController {
     }
 
     private func updateFnWatcher() {
+        if !stopped && shortcutMode == .dictation && HotkeyManager.isAccessibilityTrusted {
+            dictationKeys.start()
+        } else {
+            dictationKeys.stop()
+        }
         if shortcutMode.supportsFnSync && syncKeyboardFn && HotkeyManager.isAccessibilityTrusted {
             hotkey.startFnWatcher()
         } else {
@@ -214,7 +345,7 @@ final class BeanController {
         }
     }
 
-    /// 微信模式下，菜单栏与实体键都能开始和结束输入。
+    /// 听写模式下，菜单栏与实体键都能开始和结束输入。
     func toggleRecordingFromMac() {
         guard connectionState == .ready, let s = session else { return }
         switch streamPhase {
@@ -254,17 +385,21 @@ final class BeanController {
     // MARK: BLE 连接循环
 
     private func startConnectLoop() {
-        guard connectTask == nil else { return }
+        guard let link, !stopped, !receiverOnly, connectTask == nil else { return }
         connectTask = Task { [weak self] in
             guard let self else { return }
             var backoff: UInt64 = 2
             while !Task.isCancelled {
                 do {
-                    try await self.link.waitPoweredOn()
-                    try await self.connectOnce()
-                    backoff = 2
+                    try await link.waitPoweredOn()
+                    try Task.checkCancellation()
+                    try await self.connectOnce(using: link)
+                    try Task.checkCancellation()
+                    return
+                } catch is CancellationError {
                     return
                 } catch {
+                    guard !Task.isCancelled else { return }
                     self.connectionState = .failed("\(error)")
                     Log.write("连接失败（\(backoff)s 后重试）：\(error)")
                     try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
@@ -274,61 +409,125 @@ final class BeanController {
         }
     }
 
-    private func connectOnce() async throws {
-        connectionState = .searching
-
-        var target: CBPeripheral?
-
-        // 1. 优先取回系统里已经连着的录音豆（不广播也能秒连）
-        let connected = link.retrieveConnected()
-        if let p = connected.first {
-            Log.write("发现系统已连接的录音豆：\(p.name ?? "soundcore Work") (\(p.identifier.uuidString))")
-            target = p
+    private func verifyDiscovery(_ scanner: Link) throws {
+        try Task.checkCancellation()
+        guard self.link === scanner, !stopped, !receiverOnly else { throw CancellationError() }
+        guard MacActivity.unlocked, follow?.direct != true || follow?.connected == false else {
+            throw LinkError.missing("等待独立连接")
         }
+    }
 
-        // 2. 尝试上次记住的设备 UUID
-        if target == nil,
-           let savedStr = try? String(contentsOf: lastDeviceURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let uuid = UUID(uuidString: savedStr),
-           let p = link.retrieve(uuid) {
+    /// Read status only. Keep a connection exclusively when the serial matches
+    /// the user's choice. Release every other candidate before showing the picker.
+    private func identify(_ id: UUID, expected: String?, scanner: Link, cached: Bool = false) async throws -> RecorderIdentity? {
+        try verifyDiscovery(scanner)
+        let probe = RecorderProbe()
+        currentProbe = probe
+        var retained = false
+        defer {
+            if !retained {
+                probe.link.retire()
+                if currentProbe === probe { currentProbe = nil }
+            }
+        }
+        let result = try? await probe.identify(id, cached: cached)
+        try verifyDiscovery(scanner)
+        retained = result?.matches(expected) == true
+        return result
+    }
+
+    private func findRecorder(using scanner: Link) async throws -> RecorderIdentity {
+        let known = (try? String(contentsOf: lastDeviceURL, encoding: .utf8))
+            .flatMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let wanted = pendingChoice?.serial ?? pinnedSerial
+        if let wanted, let hint = pendingChoice?.id ?? known {
             connectionState = .connecting
-            Log.write("尝试直连上次设备：\(uuid.uuidString)")
-            do {
-                try await link.connect(p, timeout: 6, scanAssist: true)
-                target = p
-            } catch {
-                Log.write("直连上次设备失败：\(error)，改走扫描")
-                target = nil
+            if let match = try await identify(hint, expected: wanted, scanner: scanner, cached: true), match.matches(wanted) {
+                return match
             }
         }
 
-        // 3. 主动 BLE 扫描
-        if target == nil {
-            Log.write("正在扫描录音豆（6 秒）…")
-            let found = await link.scan(seconds: 6)
-            Log.write("扫描到 \(found.count) 个候选设备：" + found.map { "\($0.name) rssi=\($0.rssi) match=\($0.serviceMatch)" }.joined(separator: ", "))
-            guard let chosen = found.first(where: \.serviceMatch) ?? found.first else {
-                throw LinkError.missing("未发现录音豆（请确认录音豆不在充电盒里或按一下机身按键唤醒）")
+        while true {
+            try verifyDiscovery(scanner)
+            connectionState = .searching
+            let nearby = await scanner.scan(seconds: 9)
+            try verifyDiscovery(scanner)
+            // Some firmware advertises the service in service data only.
+            // Filter the results after scanning to include those advertisements.
+            var ids = scanner.retrieveConnected().map(\.identifier)
+            ids += nearby.filter(\.serviceMatch).map { $0.peripheral.identifier }
+            var seen = Set<UUID>()
+            var found: [RecorderIdentity] = []
+            var unavailable = 0
+            let unique = ids.filter { seen.insert($0).inserted }
+            for (index, id) in unique.enumerated() {
+                connectionState = .readingSerial(index + 1, unique.count)
+                guard let device = try await identify(id, expected: wanted, scanner: scanner) else {
+                    unavailable += 1
+                    continue
+                }
+                if device.matches(wanted) { return device }
+                found.append(device)
             }
-            if !chosen.name.isEmpty { deviceName = chosen.name }
-            target = chosen.peripheral
+            if wanted != nil {
+                // Never replace a saved recorder just because another one is nearby.
+                throw LinkError.missing("已选择的录音豆")
+            }
+            guard !ids.isEmpty else { throw LinkError.missing("录音豆") }
+            try verifyDiscovery(scanner)
+            let picker = RecorderPicker(found: found, unavailable: unavailable)
+            currentPicker = picker
+            let choice = picker.show()
+            if currentPicker === picker { currentPicker = nil }
+            try verifyDiscovery(scanner)
+            switch choice {
+            case .refresh: continue
+            case .cancel:
+                connectionState = .failed("未确认录音豆，点「重新连接」重试")
+                throw CancellationError()
+            case .selected(let device):
+                pendingChoice = device
+                connectionState = .connecting
+                // The device might have changed address while the dialog was open.
+                guard let verified = try await identify(device.id, expected: device.serial, scanner: scanner),
+                      verified.matches(device.serial) else { throw LinkError.missing("已选择的录音豆") }
+                return verified
+            }
         }
+    }
 
-        guard let peripheral = target else { throw LinkError.missing("录音豆") }
-
-        if !link.sync({ link.isConnected }) {
-            connectionState = .connecting
-            try await link.connect(peripheral, timeout: 15, scanAssist: true)
+    private func connectOnce(using scanner: Link) async throws {
+        let selected = try await findRecorder(using: scanner)
+        guard let probe = currentProbe else { throw CancellationError() }
+        let link = probe.link
+        defer {
+            if currentProbe === probe {
+                currentProbe = nil
+                link.retire()
+            }
         }
-
         _ = await link.waitForWriteLimit(timeout: 2)
-        if let name = peripheral.name, !name.isEmpty { deviceName = name }
-        try? peripheral.identifier.uuidString.write(to: lastDeviceURL, atomically: true, encoding: .utf8)
-
+        try verifyDiscovery(scanner)
+        guard selected.matches(pendingChoice?.serial ?? pinnedSerial), link.sync({ link.isConnected }) else {
+            throw LinkError.disconnected
+        }
         let s = D3200Session(link: link)
-        Log.write("开始 ECDH 握手…")
+        Log.write("序列号已核对，开始 ECDH 握手…")
         try await s.handshake()
+        try verifyDiscovery(scanner)
+        watchConnection(link)
+        guard link.sync({ link.isConnected }) else { throw LinkError.disconnected }
+        currentProbe = nil
+        self.link = link
+        scanner.retire()
         Log.write("ECDH 握手成功")
+        if pendingChoice != nil {
+            UserDefaults.standard.set(selected.serial, forKey: RecorderIdentity.preference)
+            pendingChoice = nil
+            follow?.recorderChanged()
+        }
+        try? selected.id.uuidString.write(to: lastDeviceURL, atomically: true, encoding: .utf8)
+        if let name = link.retrieve(selected.id)?.name, !name.isEmpty { deviceName = name }
         recordAuthStatus(from: s)
 
         if s.authResult == .ok {
@@ -340,14 +539,19 @@ final class BeanController {
             }
         }
 
+        try Task.checkCancellation()
         let info = try? await s.deviceInfo()
+        try Task.checkCancellation()
         if let info {
             applyDeviceInfo(info)
             Log.write("设备信息：firmware=\(info.firmware) battery=\(info.micBattery.map(String.init) ?? "?")% case=\(info.caseBattery.map(String.init) ?? "?")% recording=\(info.recording.map(String.init) ?? "?")")
         }
 
-        s.observeEvents { [weak self] event in
-            Task { @MainActor in self?.handleDeviceEvent(event) }
+        s.observeEvents { [weak self, weak s] event in
+            Task { @MainActor in
+                guard let self, let s, self.session === s else { return }
+                self.handleDeviceEvent(event)
+            }
         }
         // 记录所有非音频分片的设备主动帧，用于排查按键响应延迟与固件事件
         link.sync {
@@ -369,12 +573,15 @@ final class BeanController {
         if info?.recording == true {
             Log.write("检测到录音豆已在录音状态，自动接管实时音频流…")
             if let newest = try? await s.listFiles().first?.id {
+                try Task.checkCancellation()
+                guard session === s, streamPhase == .idle else { return }
                 openLiveAudio(fileId: newest, byKeyboard: false)
             } else {
                 Log.write("自动接管失败：未读取到最新文件 id")
             }
         } else {
-            weType.finish()
+            follow?.end()
+            dictation.finish()
             Log.write("录音豆就绪，等待按键触发")
         }
     }
@@ -396,14 +603,26 @@ final class BeanController {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000_000)
                 guard !Task.isCancelled, let self, let s = self.session, self.connectionState == .ready else { return }
-                if let info = try? await s.deviceInfo() {
+                if let info = try? await s.deviceInfo(), !Task.isCancelled, self.session === s {
                     self.applyDeviceInfo(info)
                 }
             }
         }
     }
 
+    private func interruptFollow() {
+        streamGeneration += 1
+        notifiedFileIds.removeAll()
+        sessionStartedAt = nil
+        if follow != nil {
+            follow?.detachBluetooth()
+            dictation.finish()
+        }
+    }
+
     private func handleDisconnect() {
+        guard !stopped else { return }
+        interruptFollow()
         Log.write("录音豆连接断开，2 秒后自动重连")
         stopWatchdog()
         batteryPollTask?.cancel()
@@ -416,6 +635,8 @@ final class BeanController {
         streamRefusedNote = nil
         authStatusSummary = nil
         session = nil
+        link?.retire()
+        link = Link()
         connectionState = .searching
         connectTask?.cancel()
         connectTask = nil
@@ -428,6 +649,7 @@ final class BeanController {
     // MARK: 设备事件处理（按录音豆实体按键）
 
     private func handleDeviceEvent(_ event: DeviceEvent) {
+        guard !stopped else { return }
         switch event {
         case let .battery(rec, box):
             if let rec { battery = rec }
@@ -509,7 +731,7 @@ final class BeanController {
     // MARK: 实时音频流 → BlackHole 2ch
 
     private func openLiveAudio(fileId: UInt32, byKeyboard: Bool, fromButton: Bool = false) {
-        guard let s = session else { return }
+        guard !stopped, let link, let s = session else { return }
         do {
             try audio.ensureRunning()
             audioDeviceReady = true
@@ -536,6 +758,15 @@ final class BeanController {
         streamRefusedNote = nil
         if sessionStartedAt == nil { sessionStartedAt = Date() }
 
+        let freshStart = streamPhase == .startingByKeyboard || fromButton
+        if freshStart { attachedRecording = false }
+        else if streamPhase == .idle {
+            attachedRecording = true
+            notifiedFileIds.removeAll()
+        }
+        streamGeneration += 1
+        let generation = streamGeneration
+        let following = follow != nil
         do {
             let audioRef = audio
             let st = try s.startRealtime(
@@ -543,16 +774,23 @@ final class BeanController {
                 discardFrames: true,
                 onRefused: { [weak self] code in
                     Task { @MainActor [weak self] in
-                        self?.handleRealtimeStreamRefused(fileId: fileId, code: code)
+                        guard let self, self.streamGeneration == generation else { return }
+                        self.handleRealtimeStreamRefused(fileId: fileId, code: code)
                     }
                 },
                 onFrame: { [weak self] _, frame in
                     let toc = frame.first
                     guard let pcm = decBox.decode(frame) else { return }
-                    let peak = audioRef.feed(pcm, gain: 2.0)
+                    // Leave the original standalone audio path on the BLE queue. In follow
+                    // mode serialize target selection and delivery with start/stop events.
+                    let localPeak = following ? 0 : audioRef.feed(pcm, gain: 2.0)
                     let now = Date()
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, generation == self.streamGeneration else { return }
+                        var peak = localPeak
+                        if let follow = self.follow {
+                            peak = follow.deliver(frame, pcm: pcm)
+                        }
                         self.lastAudioFrameAt = now
                         if self.streamStalled { self.streamStalled = false }
                         if self.streamRefusedNote != nil { self.streamRefusedNote = nil }
@@ -560,24 +798,27 @@ final class BeanController {
                         if peak > self.sessionMaxPeak { self.sessionMaxPeak = peak }
                         if self.frameCount == 1 {
                             self.firstFrameTOC = toc
-                            Log.write(String(format: "已收到首帧实时音频并送入 BlackHole 2ch (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
+                            Log.write(String(format: "已收到首帧实时音频 (TOC=0x%02X, samples=%d, peak=%.4f, engineRunning=%@)",
                                              toc ?? 0, pcm.frameLength, peak, self.audio.isRunning ? "true" : "false"))
                         }
                     }
                 }
             )
             stream = st
-            let freshStart = streamPhase == .startingByKeyboard || fromButton
+            if freshStart { follow?.begin() }
+            else { follow?.restoreAudio() }
             streamPhase = .streaming(fileId: fileId, byKeyboard: byKeyboard)
             // 断线续接和看门狗重启只恢复音频，不能再次切换听写。
-            if freshStart && shortcutMode == .weType {
-                weType.start()
+            if freshStart && shortcutMode == .dictation {
+                if follow == nil || (follow?.turns == nil && follow?.target == .local) { dictation.start() }
             } else if fromButton {
                 hotkey.trigger(shortcutMode)
             }
             startWatchdog()
             Log.write("实时音频流已开启 fileId=\(fileId) byKeyboard=\(byKeyboard)")
         } catch {
+            follow?.end()
+            dictation.finish()
             Log.write("开启实时流失败：\(error)")
             streamPhase = .idle
         }
@@ -615,6 +856,7 @@ final class BeanController {
 
     private func handleRealtimeStreamRefused(fileId: UInt32, code: UInt8) {
         let alreadyReported = (streamRefusedCode == code)
+        interruptFollow()
         streamRefusedCode = code
         stopWatchdog()
         streamStalled = true
@@ -659,7 +901,7 @@ final class BeanController {
     }
 
     private func checkStreamHealth() async {
-        guard case let .streaming(fileId, byKeyboard) = streamPhase, !recoveringStream else { return }
+        guard let link, case let .streaming(fileId, byKeyboard) = streamPhase, !recoveringStream else { return }
 
         // 1. 确保 BlackHole 输出引擎未暂停且未被输入法 ducking 静音
         if !audio.isRunning {
@@ -692,18 +934,22 @@ final class BeanController {
         }
 
         // 探活：查询设备真实状态
-        if let info = try? await s.deviceInfo() {
+        let info = try? await s.deviceInfo()
+        guard !Task.isCancelled, self.session === s else { return }
+        if let info {
             battery = info.micBattery
             if info.recording == true {
                 // 设备仍在录音，只是停止推流或自动切了新文件：立刻重新发 1A/07 拉流
                 let newest = (try? await s.listFiles().first?.id) ?? fileId
+                guard !Task.isCancelled, self.session === s else { return }
                 Log.write("看门狗：设备仍在录音（fileId=\(newest)），重新拉起实时音频流…")
                 stream?.stop()
                 stream = nil
                 openLiveAudio(fileId: newest, byKeyboard: byKeyboard)
                 return
             } else {
-                weType.finish()
+                follow?.end()
+                dictation.finish()
                 // 设备已经停止录音（例如自动关机、放回充电盒或漏收了 18/82）
                 Log.write("看门狗：设备已停止录音（charging=\(info.micCharging)），同步状态为空闲")
                 stream?.stop()
@@ -728,7 +974,7 @@ final class BeanController {
             return
         }
         let duration = sessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-        let provenNew = notifiedFileIds.contains(fileId)
+        let provenNew = !attachedRecording && notifiedFileIds.contains(fileId)
         streamPhase = .stopping
 
         Task { @MainActor [weak self] in
@@ -737,8 +983,13 @@ final class BeanController {
             try? await Task.sleep(nanoseconds: 380_000_000)
 
             guard self.streamPhase == .stopping, self.session === s else { return }
-            if self.shortcutMode == .weType {
-                self.weType.finish()
+            self.streamGeneration += 1
+            // Keep the original if forwarding was interrupted or this recording was
+            // already in progress when the host attached.
+            let routed = self.follow.map { !$0.preserveRecording && $0.target != .interrupted } ?? true
+            self.follow?.end()
+            if self.shortcutMode == .dictation {
+                self.dictation.finish()
             } else if triggeredByBeanButton {
                 self.hotkey.trigger(self.shortcutMode)
             }
@@ -760,9 +1011,11 @@ final class BeanController {
                              fileId, duration, frames, toc, maxPeak, pulled, self.audio.isRunning ? "true" : "false"))
 
             // 自动清理本次产生的临时语音输入录音（只删明确属于本次新建的短录音）
-            if self.autoDeleteTempRecording && provenNew {
+            if self.autoDeleteTempRecording && provenNew && routed && !self.stopped {
+                self.pendingCleanup += 1
+                defer { self.pendingCleanup -= 1 }
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard self.streamPhase == .idle else { return }
+                guard !self.stopped, self.session === s, self.streamPhase == .idle else { return }
                 do {
                     _ = try await s.deleteFile(id: fileId) { file in
                         if file.durationSeconds > duration + 8.0 {
