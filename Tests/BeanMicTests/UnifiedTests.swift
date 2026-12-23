@@ -30,12 +30,12 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
 @Test func presetIsLocalTaggedAndBalanced() throws {
     let source = try #require(CGEventSource(stateID:.privateState))
     for t in [InternalTrigger.nine,.eight] {
-        let events = t.events(source:source,base:.maskAlphaShift)
+        let events = t.events(source:source,base:.maskAlphaShift,provider:.weType)
         #expect(events.map(\.type) == [.flagsChanged,.flagsChanged,.keyDown,.keyUp,.flagsChanged,.flagsChanged])
         #expect(events.last?.flags == .maskAlphaShift)
         #expect(events.allSatisfy { !$0.flags.contains(.maskAlternate) && !$0.flags.contains(.maskCommand) &&
             $0.getIntegerValueField(.eventSourceUserData) == HotkeyManager.syntheticTag })
-        #expect(events[2].getIntegerValueField(.keyboardEventKeycode) == Int64(t.key))
+        #expect(events[2].getIntegerValueField(.keyboardEventKeycode) == Int64(t.key(for: .weType)))
     }
 }
 
@@ -57,10 +57,10 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
     var downstream = [TurnPacket](), upstream = [TurnPacket]()
     lazy var host = DictationCoordinator(role:.host,preset:.nine,
         local: { [unowned self] in ready(self.select == .host ? 2 : 4000, mic:self.hostMic) },
-        mic: { [unowned self] in self.hostMic }, toggle: { [unowned self] in self.hostEvents += 1; self.hostMic.toggle(); return true })
+        mic: { [unowned self] in self.hostMic }, toggle: { [unowned self] _ in self.hostEvents += 1; self.hostMic.toggle(); return true })
     lazy var guest = DictationCoordinator(role:.receiver,preset:.eight,
         local: { [unowned self] in ready(self.select == .receiver ? 2 : 4000, mic:self.guestMic) },
-        mic: { [unowned self] in self.guestMic }, toggle: { [unowned self] in self.guestEvents += 1; self.guestMic.toggle(); return true })
+        mic: { [unowned self] in self.guestMic }, toggle: { [unowned self] _ in self.guestEvents += 1; self.guestMic.toggle(); return true })
     func start() {
         host.clock = { [unowned self] in self.time }
         guest.clock = host.clock
@@ -206,7 +206,7 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
 @Test @MainActor func delayedActivationAfterTransportLossIsClosedOnce() {
     let p = Pair()
     p.start()
-    p.guest.toggle = { [unowned p] in
+    p.guest.toggle = { [unowned p] _ in
         p.guestEvents += 1
         if p.guestEvents > 1 { p.guestMic = false }
         return true
@@ -240,7 +240,7 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
 @Test @MainActor func pendingBluetoothReleaseAllowsOnlyFinishingTheCurrentTurn() {
     var mic = false, time = 0.0, posts = 0
     let host = DictationCoordinator(role: .host, preset: .nine, local: { ready(0) },
-        mic: { mic }, toggle: { posts += 1; mic.toggle(); return true })
+        mic: { mic }, toggle: { _ in posts += 1; mic.toggle(); return true })
     host.clock = { time }
     host.sourceOpen = true
     host.request()

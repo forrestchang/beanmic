@@ -16,7 +16,7 @@ protocol FollowAudioOutput: AnyObject {
 extension AudioBridge: FollowAudioOutput {}
 
 /// Owns a single paired connection. Only a receiver decodes incoming frames.
-/// The peer can request one fixed WeType shortcut, never arbitrary key events.
+/// The peer can request one fixed dictation shortcut, never arbitrary key events.
 @MainActor
 final class FollowSession {
     let config: FollowConfig
@@ -69,7 +69,7 @@ final class FollowSession {
     private var routeRevision = 0
     private(set) var preserveRecording = false
     private var decoder: OpusDecoder?
-    private var weType: WeTypeShortcut
+    private var dictation: DictationShortcut
     private var generation = 0
     private var finishing = false
     private var tick: DispatchSourceTimer?
@@ -119,7 +119,7 @@ final class FollowSession {
         }
         if config.role == .receiver {
             if !audio.isRunning { return "已连接 · 等待 BlackHole 2ch" }
-            if !canTrigger() { return "已连接 · 请检查微信输入法和辅助功能" }
+            if !canTrigger() { return "已连接 · 请检查语音输入法和辅助功能" }
             return "已连接主机 · 等待输入"
         }
         switch router.preferred(local: readIdle(), now: now) {
@@ -138,12 +138,12 @@ final class FollowSession {
           readIdle: @escaping @MainActor () -> UInt32 = { MacActivity.idle },
           canTrigger: @escaping () -> Bool = {
               HotkeyManager.isAccessibilityTrusted &&
-                  !NSRunningApplication.runningApplications(withBundleIdentifier: "com.tencent.inputmethod.wetype").isEmpty
-          }, weType: WeTypeShortcut = WeTypeShortcut(), preset: InternalTrigger = .legacy) {
+                  (InternalTrigger.current != .legacy || DictationProvider.weType.running)
+          }, dictation: DictationShortcut = DictationShortcut(), preset: InternalTrigger = .legacy) {
         guard let key = config.key, config.role != .standalone else { return nil }
         self.readIdle = readIdle
         self.canTrigger = canTrigger
-        self.weType = weType
+        self.dictation = dictation
         self.audio = audio
         self.config = config
         network = FollowLink(role: config.role, key: key)
@@ -172,12 +172,14 @@ final class FollowSession {
         }
     }
 
+    // Choose the computer before resolving its IME. Marking a Mac with
+    // ABC selected as offline would incorrectly trigger the other Mac.
     private func presence() -> Presence {
         if lastFocus == nil || now - (lastFocus?.0 ?? 0) > 0.18 {
             lastFocus = (now, Presence.editableFocus())
         }
         let idle = readIdle()
-        let listening = WeTypeShortcut.isListening
+        let listening = DictationShortcut.isListening
         let ready = !sleeping && idle != .max && !IsSecureEventInputEnabled() && tapReady() &&
             audio.isRunning && canTrigger() && listening != nil
         return Presence(idle: idle, click: Presence.clickAge, focus: lastFocus?.1 == true,
@@ -435,7 +437,7 @@ final class FollowSession {
         onChange?()
     }
 
-    // The receiver has finished and the recorder is still streaming. WeType
+    // The receiver has finished and the recorder is still streaming. The input method
     // can open the local microphone before the final modifier release or
     // without a complete HID gesture. Recover only an unassigned stream.
     private func recoverWaitingInput() {
@@ -451,14 +453,14 @@ final class FollowSession {
         audio.clearBuffer()
         router.end()
         router.restoreAudio(unlocked: true)
-        Log.write("检测到本机微信收音，已恢复录音豆 → BlackHole 2ch")
+        Log.write("检测到本机输入法收音，已恢复录音豆 → BlackHole 2ch")
         onChange?()
     }
 
     func listeningChanged(_ active: Bool, manual: Bool) {
         guard !sleeping else { return }
         if let turns {
-            Log.write(active ? "微信麦克风开启" : "微信麦克风关闭")
+            Log.write(active ? "输入法麦克风开启" : "输入法麦克风关闭")
             turns.tick()
             if active && !turns.busy && target == .idle && sourceOpen && config.role == .host && !prefersRemote {
                 localListening = true
@@ -470,7 +472,7 @@ final class FollowSession {
         if config.role == .receiver && !direct {
             guard receiving || manual || manualReceiverActive else { return }
             manualReceiverActive = active && manual
-            if receiving { weType.observeListening(active) }
+            if receiving { dictation.observeListening(active) }
             if network.supportsDictation && (!active || (manual && activity != .max)) {
                 network.send(.dictation(active))
             }
@@ -594,8 +596,8 @@ final class FollowSession {
             generation += 1
             decoder = newDecoder
             audio.clearBuffer()
-            if manualReceiverActive { weType.observeListening(true) }
-            else { weType.start() }
+            if manualReceiverActive { dictation.observeListening(true) }
+            else { dictation.start() }
             onChange?()
         case .opus(let data):
             guard let decoder, let pcm = try? decoder.decode(Array(data)) else { return }
@@ -628,7 +630,7 @@ final class FollowSession {
         decoder = nil
         finishing = false
         audio.clearBuffer()
-        weType.finish()
+        dictation.finish()
         onChange?()
     }
 }

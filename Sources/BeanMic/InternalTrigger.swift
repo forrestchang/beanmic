@@ -10,22 +10,27 @@ enum InternalTrigger: UInt8, CaseIterable {
     static var current: Self {
         Self(rawValue: UInt8(clamping: UserDefaults.standard.integer(forKey: preference))) ?? .legacy
     }
-    var title: String {
+    // The two existing v2 presets stay wire compatible. The target Mac
+    // expands its own preset into distinct, local-only IME shortcuts.
+    var title: String { title(for: .weType) }
+    func title(for provider: DictationProvider) -> String {
         switch self {
         case .legacy: return "兼容模式 · 左 ⌥ + 左 ⌘"
-        case .nine: return "⌃ ⇧ 9"
-        case .eight: return "⌃ ⇧ 8"
+        case .nine: return provider == .weType ? "⌃ ⇧ 9" : "⌃ ⇧ 7"
+        case .eight: return provider == .weType ? "⌃ ⇧ 8" : "⌃ ⇧ 6"
         }
     }
-    var key: Int {
+    func key(for provider: DictationProvider) -> Int {
         switch self {
         case .legacy: return kVK_Command
-        case .nine: return kVK_ANSI_9
-        case .eight: return kVK_ANSI_8
+        case .nine: return provider == .weType ? kVK_ANSI_9 : kVK_ANSI_7
+        case .eight: return provider == .weType ? kVK_ANSI_8 : kVK_ANSI_6
         }
     }
-    func events(source: CGEventSource, base: CGEventFlags) -> [CGEvent] {
-        if self == .legacy { return WeTypeShortcut.events(source: source, base: base) }
+    func events(source: CGEventSource, base: CGEventFlags, provider: DictationProvider) -> [CGEvent] {
+        guard self != .legacy || provider == .weType else { return [] }
+        if self == .legacy { return DictationShortcut.events(source: source, base: base) }
+        let key = key(for: provider)
         let ctrl = base.union([.maskControl, CGEventFlags(rawValue: UInt64(NX_DEVICELCTLKEYMASK))])
         let both = ctrl.union([.maskShift, CGEventFlags(rawValue: UInt64(NX_DEVICELSHIFTKEYMASK))])
         let steps: [(Int, CGEventType, CGEventFlags)]

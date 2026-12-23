@@ -2,17 +2,16 @@
 
 import AppKit
 import Carbon
-import CoreAudio
 import IOKit.hidsystem
 
-/// 微信输入法「启动语音输入」区分左右修饰键。不能加空格，否则可能触发其他应用。
-struct WeTypeShortcut {
+/// Toggle a single input method, never inject text or Return.
+struct DictationShortcut {
     private var startedHere = false
     private let listening: () -> Bool?
-    private let post: () -> Bool
+    private let post: (DictationRoute.Intent) -> Bool
 
-    init(listening: @escaping () -> Bool? = { WeTypeShortcut.isListening },
-         post: @escaping () -> Bool = WeTypeShortcut.send) {
+    init(listening: @escaping () -> Bool? = { DictationShortcut.isListening },
+         post: @escaping (DictationRoute.Intent) -> Bool = DictationShortcut.send) {
         self.listening = listening
         self.post = post
     }
@@ -20,7 +19,7 @@ struct WeTypeShortcut {
     // 没有进程音频状态时按成对的开始和停止事件工作。
     mutating func start() {
         guard !startedHere, listening() != true else { return }
-        startedHere = post()
+        startedHere = post(.start)
     }
 
     mutating func finish() {
@@ -28,36 +27,23 @@ struct WeTypeShortcut {
         startedHere = false
         // 用户可能已用键盘结束输入，此时再次发送组合键会开启新的听写。
         guard listening() != false else { return }
-        _ = post()
+        _ = post(.finish)
     }
 
     mutating func observeListening(_ active: Bool) {
         startedHere = active
     }
 
-    private static let bundleID = "com.tencent.inputmethod.wetype"
+    // All routing runs on the main run loop, outside the event tap.
+    private static var route = DictationRoute()
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    // 只查询微信输入法是否正在使用麦克风，不读取它的音频或文本。
     static var isListening: Bool? {
-        guard #available(macOS 14.2, *) else { return nil }
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-        guard !apps.isEmpty else { return false }
-        for app in apps {
-            var pid = app.processIdentifier
-            var proc = AudioObjectID(kAudioObjectUnknown)
-            var size = UInt32(MemoryLayout.size(ofValue: proc))
-            var address = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
-                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
-                UInt32(MemoryLayout<pid_t>.size), &pid, &size, &proc) == noErr else { return nil }
-            guard proc != kAudioObjectUnknown else { continue }
-            address.mSelector = kAudioProcessPropertyIsRunningInput
-            var active: UInt32 = 0
-            guard AudioObjectGetPropertyData(proc, &address, 0, nil, &size, &active) == noErr else { return nil }
-            if active != 0 { return true }
-        }
-        return false
+        let provider = route.owner ?? DictationProvider.current
+        guard let provider else { return false }
+        let active = provider.isListening
+        route.observe(provider, active: active, now: now)
+        return active
     }
 
     static func events(source: CGEventSource, base: CGEventFlags) -> [CGEvent] {
@@ -76,14 +62,14 @@ struct WeTypeShortcut {
         }
     }
 
-    private static let queue = DispatchQueue(label: "BeanMic.WeTypeChord", qos: .userInteractive)
+    private static let queue = DispatchQueue(label: "BeanMic.DictationChord", qos: .userInteractive)
 
     @discardableResult
-    static func send() -> Bool {
-        postChord(base: CGEventSource.flagsState(.combinedSessionState))
+    static func send(_ intent: DictationRoute.Intent = .toggle) -> Bool {
+        postChord(base: CGEventSource.flagsState(.combinedSessionState), intent: intent)
     }
 
-    // A swallowed keyDown never updates the combined session state. WeType
+    // A swallowed keyDown never updates the combined session state. An IME
     // can have swallowed the preceding Cmd release there too. Use the flags
     // from the actual plain key, retaining Caps Lock but no key-specific bits.
     static func commitBase(for flags: CGEventFlags) -> CGEventFlags? {
@@ -92,24 +78,34 @@ struct WeTypeShortcut {
         return flags.intersection(.maskAlphaShift)
     }
 
-    static func commit(plainKeyFlags: CGEventFlags) -> Bool {
+    static func commit(plainKeyFlags: CGEventFlags, intent: DictationRoute.Intent = .finish) -> Bool {
         guard let base = commitBase(for: plainKeyFlags) else { return false }
-        return postChord(base: base)
+        return postChord(base: base, intent: intent)
     }
 
-    private static func postChord(base: CGEventFlags) -> Bool {
+    private static func postChord(base: CGEventFlags, intent: DictationRoute.Intent) -> Bool {
         guard HotkeyManager.isAccessibilityTrusted else {
-            Log.write("微信快捷键需要在系统设置中授权 BeanMic 辅助功能")
+            Log.write("语音快捷键需要在系统设置中授权 BeanMic 辅助功能")
             return false
         }
         guard base.intersection([.maskAlternate, .maskCommand, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty,
               let source = CGEventSource(stateID: .hidSystemState) else {
-            Log.write("已有修饰键按下或无法创建事件源，跳过微信快捷键")
+            Log.write("已有修饰键按下或无法创建事件源，跳过语音快捷键")
             return false
         }
         let trigger = InternalTrigger.current
-        let chord = trigger.events(source: source, base: base)
+        let current = DictationProvider.current
+        guard let target = route.owner ?? current, target.running else {
+            Log.write("请先切换到微信输入法或豆包输入法")
+            return false
+        }
+        let active = target.isListening
+        let otherBusy = DictationProvider.allCases.contains { $0 != target && $0.isListening != false }
+        guard route.permits(intent, selected: current, active: active, otherBusy: otherBusy,
+                            legacy: trigger == .legacy, now: now) else { return false }
+        let chord = trigger.events(source: source, base: base, provider: target)
         guard chord.count == (trigger == .legacy ? 4 : 6) else { return false }
+        route.posted(target, stopping: active == true, now: now)
         queue.async {
             let delays = trigger == .legacy ? [0.0, 0.025, 0.075, 0.025] : Array(repeating: 0.035, count: 6)
             for (event, delay) in zip(chord, delays) {
@@ -117,7 +113,7 @@ struct WeTypeShortcut {
                 event.timestamp = DispatchTime.now().uptimeNanoseconds
                 event.post(tap: .cghidEventTap)
             }
-            Log.write("已发送微信语音快捷键：\(trigger.title)")
+            Log.write("已发送\(target.name(.chinese))语音快捷键：\(trigger.title(for: target))")
         }
         return true
     }

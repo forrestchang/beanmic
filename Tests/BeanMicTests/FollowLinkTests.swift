@@ -107,7 +107,7 @@ private final class SampleSink: FollowAudioOutput {
                                           readIdle: { hostIdle }, canTrigger: { true }))
     let receiver = try #require(FollowSession(config: .init(role: .receiver, key: key), audio: sink,
         readIdle: { receiverIdle }, canTrigger: { true },
-        weType: WeTypeShortcut(listening: { nil }, post: { shortcutCount += 1; return true })))
+        dictation: DictationShortcut(listening: { nil }, post: { _ in shortcutCount += 1; return true })))
     host.start()
     receiver.start()
     defer { host.stop(); receiver.stop() }
@@ -160,7 +160,7 @@ private final class SampleSink: FollowAudioOutput {
     let config = FollowConfig(role: .receiver, key: key, smartStandalone: true)
     let receiver = try #require(FollowSession(config: config, audio: SampleSink(),
         readIdle: { 10 }, canTrigger: { true },
-        weType: WeTypeShortcut(listening: { nil }, post: { shortcuts += 1; return true })))
+        dictation: DictationShortcut(listening: { nil }, post: { _ in shortcuts += 1; return true })))
     host.onBluetoothChange = { hostChanges.append($0) }
     receiver.onBluetoothChange = { receiverChanges.append($0) }
     receiver.bluetoothBusy = { pendingCleanup }
@@ -242,7 +242,7 @@ private final class SampleSink: FollowAudioOutput {
         readIdle: { hostIdle }, canTrigger: { true }))
     let receiver = try #require(FollowSession(config: .init(role: .receiver, key: key), audio: SampleSink(),
         readIdle: { 10 }, canTrigger: { true },
-        weType: WeTypeShortcut(listening: { listening }, post: { count += 1; return true })))
+        dictation: DictationShortcut(listening: { listening }, post: { _ in count += 1; return true })))
     host.start()
     receiver.start()
     defer { host.stop(); receiver.stop() }
@@ -309,8 +309,8 @@ private final class SampleSink: FollowAudioOutput {
     g.local = { Presence(idle:5,click:focus == .host ? 8000 : 1,focus:true,ready:true,listening:gMic) }
     h.mic = { hMic }
     g.mic = { gMic }
-    h.toggle = { hPosts += 1; hMic.toggle(); return true }
-    g.toggle = { gPosts += 1; gMic.toggle(); return true }
+    h.toggle = { _ in hPosts += 1; hMic.toggle(); return true }
+    g.toggle = { _ in gPosts += 1; gMic.toggle(); return true }
     host.start()
     guest.start()
     defer { host.stop(); guest.stop() }
@@ -379,7 +379,7 @@ private final class SampleSink: FollowAudioOutput {
     var mic = false, posts = 0
     g.local = { Presence(idle: 0, click: 1, focus: true, ready: true, listening: mic) }
     g.mic = { mic }
-    g.toggle = { mic.toggle(); posts += 1; return true }
+    g.toggle = { _ in mic.toggle(); posts += 1; return true }
     receiver.start()
     defer { receiver.stop() }
     for _ in 0..<90 where !receiver.direct { try await Task.sleep(for: .milliseconds(100)) }
@@ -435,7 +435,7 @@ private final class SampleSink: FollowAudioOutput {
     try #require(!host.connected)
     let time = ProcessInfo.processInfo.systemUptime
     var posts = 0
-    h.toggle = { posts += 1; return true }
+    h.toggle = { _ in posts += 1; return true }
     h.mic = { false }
     host.checkHostHandoff(networkAvailable: false, at: time)
     #expect(host.handoffPending)
@@ -461,7 +461,7 @@ private final class SampleSink: FollowAudioOutput {
     turns.local = { Presence(idle: 0, click: 0, focus: true, ready: true, listening: mic) }
     turns.clock = { time }
     turns.mic = { mic }
-    turns.toggle = { posts += 1; mic.toggle(); return true }
+    turns.toggle = { _ in posts += 1; mic.toggle(); return true }
     let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
     let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
     pcm.frameLength = 960

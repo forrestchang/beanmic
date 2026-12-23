@@ -38,7 +38,7 @@ struct Presence: Equatable {
 
     static func choose(_ a: Presence, _ b: Presence?, last: Owner?) -> (Owner?, String) {
         guard let b else { return (a.ready ? .host : nil, "本机模式") }
-        guard !a.listening && !b.listening else { return (nil,"已有微信收音") }
+        guard !a.listening && !b.listening else { return (nil,"输入法正在收音") }
         guard a.ready || b.ready else { return (nil,"均未就绪") }
         if a.ready != b.ready { return (a.ready ? .host : .receiver,"唯一就绪端") }
         // Ignore keyboard echoes when one screen has the newest actual click.

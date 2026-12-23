@@ -71,7 +71,7 @@ final class BeanController {
 
     var shortcutMode: ShortcutMode {
         didSet {
-            if oldValue == .weType && shortcutMode != .weType { weType.finish() }
+            if oldValue == .dictation && shortcutMode != .dictation { dictation.finish() }
             UserDefaults.standard.set(shortcutMode.rawValue, forKey: "shortcutMode")
             updateFnWatcher()
             onChange?()
@@ -108,7 +108,7 @@ final class BeanController {
     private var session: D3200Session?
     private let audio = AudioBridge(targetName: "BlackHole 2ch")
     private let hotkey = HotkeyManager()
-    private var weType = WeTypeShortcut()
+    private var dictation = DictationShortcut()
     private let dictationKeys = DictationKeys()
     private var attachedRecording = false
     private var stream: RealtimeStream?
@@ -164,7 +164,7 @@ final class BeanController {
         recorders = RecorderPreferences(config: config)
         follow = FollowSession(config: config, audio: audio, preset: InternalTrigger.current)
         let savedMode = UserDefaults.standard.string(forKey: "shortcutMode")
-        shortcutMode = follow == nil ? (savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none) : .weType
+        shortcutMode = follow == nil ? (savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none) : .dictation
         if UserDefaults.standard.object(forKey: "syncKeyboardFn") == nil {
             syncKeyboardFn = true
         } else {
@@ -185,7 +185,7 @@ final class BeanController {
         stopped = false
         setupAudioBridge()
         follow?.onChange = { [weak self] in self?.onChange?() }
-        follow?.onLocalInterrupt = { [weak self] in self?.weType.finish() }
+        follow?.onLocalInterrupt = { [weak self] in self?.dictation.finish() }
         follow?.bluetoothBusy = { [weak self] in
             guard let self else { return false }
             return self.busy || self.pendingCleanup > 0
@@ -193,7 +193,7 @@ final class BeanController {
         follow?.canYieldBluetooth = { [weak self] in
             guard let self else { return false }
             return self.pendingCleanup == 0 && self.streamPhase != .startingByKeyboard &&
-                self.streamPhase != .stopping && WeTypeShortcut.isListening == false
+                self.streamPhase != .stopping && DictationProvider.allCases.allSatisfy { $0.isListening == false }
         }
         follow?.onBluetoothChange = { [weak self] enabled in
             guard let self, !self.stopped else { return }
@@ -205,19 +205,19 @@ final class BeanController {
             dictationKeys.remoteListening = { [weak turns] in turns?.remoteActive == true }
             dictationKeys.unifiedCommit = { [weak turns] in
                 if turns?.owner != nil { turns?.space() }
-                else if WeTypeShortcut.isListening == true { _ = WeTypeShortcut.commit(plainKeyFlags: []) }
+                else if DictationShortcut.isListening == true { _ = DictationShortcut.commit(plainKeyFlags: []) }
             }
         } else if follow == nil && InternalTrigger.current != .legacy {
             dictationKeys.unifiedRequest = { [weak self] in
                 guard let self, self.stream != nil, MacActivity.unlocked else { return }
-                _ = WeTypeShortcut.commit(plainKeyFlags: [])
+                _ = DictationShortcut.commit(plainKeyFlags: [], intent: .toggle)
             }
         }
         dictationKeys.preferRemote = { [weak self] in self?.follow?.prefersRemote == true }
         dictationKeys.onRemoteShortcut = { [weak self] in self?.follow?.remoteShortcut() }
         dictationKeys.onListening = { [weak self] active, manual in
             guard let self else { return }
-            if !active || (manual && self.stream != nil) { self.weType.observeListening(active) }
+            if !active || (manual && self.stream != nil) { self.dictation.observeListening(active) }
             self.follow?.listeningChanged(active, manual: manual)
         }
         updateFnWatcher()
@@ -333,7 +333,7 @@ final class BeanController {
     }
 
     private func updateFnWatcher() {
-        if !stopped && shortcutMode == .weType && HotkeyManager.isAccessibilityTrusted {
+        if !stopped && shortcutMode == .dictation && HotkeyManager.isAccessibilityTrusted {
             dictationKeys.start()
         } else {
             dictationKeys.stop()
@@ -345,7 +345,7 @@ final class BeanController {
         }
     }
 
-    /// 微信模式下，菜单栏与实体键都能开始和结束输入。
+    /// 听写模式下，菜单栏与实体键都能开始和结束输入。
     func toggleRecordingFromMac() {
         guard connectionState == .ready, let s = session else { return }
         switch streamPhase {
@@ -581,7 +581,7 @@ final class BeanController {
             }
         } else {
             follow?.end()
-            weType.finish()
+            dictation.finish()
             Log.write("录音豆就绪，等待按键触发")
         }
     }
@@ -616,7 +616,7 @@ final class BeanController {
         sessionStartedAt = nil
         if follow != nil {
             follow?.detachBluetooth()
-            weType.finish()
+            dictation.finish()
         }
     }
 
@@ -809,8 +809,8 @@ final class BeanController {
             else { follow?.restoreAudio() }
             streamPhase = .streaming(fileId: fileId, byKeyboard: byKeyboard)
             // 断线续接和看门狗重启只恢复音频，不能再次切换听写。
-            if freshStart && shortcutMode == .weType {
-                if follow == nil || (follow?.turns == nil && follow?.target == .local) { weType.start() }
+            if freshStart && shortcutMode == .dictation {
+                if follow == nil || (follow?.turns == nil && follow?.target == .local) { dictation.start() }
             } else if fromButton {
                 hotkey.trigger(shortcutMode)
             }
@@ -818,7 +818,7 @@ final class BeanController {
             Log.write("实时音频流已开启 fileId=\(fileId) byKeyboard=\(byKeyboard)")
         } catch {
             follow?.end()
-            weType.finish()
+            dictation.finish()
             Log.write("开启实时流失败：\(error)")
             streamPhase = .idle
         }
@@ -949,7 +949,7 @@ final class BeanController {
                 return
             } else {
                 follow?.end()
-                weType.finish()
+                dictation.finish()
                 // 设备已经停止录音（例如自动关机、放回充电盒或漏收了 18/82）
                 Log.write("看门狗：设备已停止录音（charging=\(info.micCharging)），同步状态为空闲")
                 stream?.stop()
@@ -988,8 +988,8 @@ final class BeanController {
             // already in progress when the host attached.
             let routed = self.follow.map { !$0.preserveRecording && $0.target != .interrupted } ?? true
             self.follow?.end()
-            if self.shortcutMode == .weType {
-                self.weType.finish()
+            if self.shortcutMode == .dictation {
+                self.dictation.finish()
             } else if triggeredByBeanButton {
                 self.hotkey.trigger(self.shortcutMode)
             }

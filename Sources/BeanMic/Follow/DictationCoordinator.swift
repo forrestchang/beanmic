@@ -14,7 +14,7 @@ final class DictationCoordinator {
     var changed: () -> Void = {}
     var local: () -> Presence
     var route: (Owner?) -> Bool = { _ in true }
-    var toggle: () -> Bool
+    var toggle: (DictationRoute.Intent) -> Bool
     var mic: () -> Bool?
     private(set) var direct = false
     private var pairedRevision: UInt64 = 0
@@ -75,8 +75,8 @@ final class DictationCoordinator {
     }
 
     init(role: FollowRole, preset: InternalTrigger, local: @escaping () -> Presence,
-         mic: @escaping () -> Bool? = { WeTypeShortcut.isListening },
-         toggle: @escaping () -> Bool = { WeTypeShortcut.commit(plainKeyFlags: []) }) {
+         mic: @escaping () -> Bool? = { DictationShortcut.isListening },
+         toggle: @escaping (DictationRoute.Intent) -> Bool = { DictationShortcut.commit(plainKeyFlags: [], intent: $0) }) {
         self.role = role
         if role == .host { epoch = UInt64.random(in: 1..<(1 << 48)) }
         self.preset = preset
@@ -116,7 +116,7 @@ final class DictationCoordinator {
     func interrupt() {
         pending = nil
         if owner == here && ownsTrigger && !postedStop {
-            if mic() == true { _ = toggle() }
+            if mic() == true { _ = toggle(.finish) }
             else if phase == .starting || cancelStart {
                 // An asynchronously posted chord may complete after a transport loss.
                 orphanUntil = clock()+2
@@ -179,7 +179,7 @@ final class DictationCoordinator {
     private func stopLocal() {
         guard !postedStop, ownsTrigger, mic() == true else { return }
         postedStop = true
-        _ = toggle()
+        _ = toggle(.finish)
     }
 
     func packet(_ p: TurnPacket) {
@@ -294,7 +294,7 @@ final class DictationCoordinator {
         trigger()
     }
 
-    /// Preserve the existing WeType turn when the recorder starts mid-sentence.
+    /// Preserve the existing dictation turn when the recorder starts mid-sentence.
     func recorderStarted() -> Bool {
         guard usingBuiltIn, owner == .receiver else { return false }
         guard phase == .active || phase == .starting else { return true }
@@ -308,16 +308,16 @@ final class DictationCoordinator {
     }
 
     private func trigger() {
-        guard toggle() else { complete(.failed); return }
+        guard toggle(.start) else { complete(.failed); return }
         ownsTrigger = true
         deadline = clock()+1.6
-        log("本机触发一次，等待微信麦克风")
+        log("本机触发一次，等待输入法收音")
     }
 
     func tick() {
         if clock() < orphanUntil && mic() == true {
             orphanUntil = 0
-            _ = toggle()
+            _ = toggle(.finish)
             log("中断后收到迟到的麦克风开启，已请求结束")
         }
         if role == .receiver && !direct && compatible && clock()-lastPresence >= 0.095 {

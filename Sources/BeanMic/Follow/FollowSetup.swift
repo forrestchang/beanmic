@@ -30,11 +30,11 @@ enum FollowSetup {
             alert.addButton(withTitle: text("关闭并忘记配对", "Turn Off and Forget"))
         case .host:
             alert.messageText = text("将这台 Mac 设为主机？", "Use this Mac as the host?")
-            alert.informativeText = text("主机通过蓝牙连接录音豆。每次开始录音时，最近操作的 Mac 会收到音频并触发微信输入法（左 ⌥ + 左 ⌘）。配对码会重新生成，旧配对将失效。", "The host connects to the recorder over Bluetooth. The most recently used Mac receives audio and starts WeType. A new pairing code will replace the old one.")
+            alert.informativeText = text("主机通过蓝牙连接录音豆。每次开始录音时，最近操作的 Mac 会收到音频并触发所选的语音输入法。配对码会重新生成，旧配对将失效。", "The host connects to the recorder over Bluetooth. The most recently used Mac receives audio and starts the selected voice input method. A new pairing code will replace the old one.")
             alert.addButton(withTitle: text("生成配对码", "Generate Pairing Code"))
         case .receiver:
             alert.messageText = text("输入主机上的配对码", "Enter the host’s pairing code")
-            alert.informativeText = text("请只与自己的主机配对。此 Mac 会发送键鼠空闲时长，接收音频并调用微信输入法（左 ⌥ + 左 ⌘）。两台 Mac 都需要 BlackHole 2ch。", "Only pair with your own host. This Mac shares activity timing, receives audio, and starts WeType. Both Macs need BlackHole 2ch.")
+            alert.informativeText = text("请只与自己的主机配对。此 Mac 会发送键鼠空闲时长，接收音频并调用所选的语音输入法。两台 Mac 都需要 BlackHole 2ch。", "Only pair with your own host. This Mac shares activity timing, receives audio, and starts the selected voice input method. Both Macs need BlackHole 2ch.")
             let field = PairingField(frame: NSRect(x: 0, y: 0, width: 380, height: 26))
             field.placeholderString = text("粘贴 32 位配对码，可包含连字符", "Paste a 32-digit code with or without hyphens")
             let smart = NSButton(checkboxWithTitle: text("智能独立模式 · 主机离线时用蓝牙直连录音豆", "Smart Standalone · Use Bluetooth when the host is offline"), target: nil, action: nil)

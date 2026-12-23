@@ -67,7 +67,7 @@ enum FollowPacket: Equatable {
     case heartbeat
     case activity(UInt32) // milliseconds idle, .max if locked or unavailable
     case start, stop
-    case dictation(Bool) // receiver WeType state, only to an advertising host
+    case dictation(Bool) // receiver dictation state, only to an advertising host
     case opus(Data)
     case serialSubscription(Bool), serialUpdate(String?), serialReceipt(SerialReceipt)
 

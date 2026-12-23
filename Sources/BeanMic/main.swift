@@ -2,6 +2,7 @@
 
 import AppKit
 import AVFoundation
+import Carbon
 import Foundation
 import ServiceManagement
 
@@ -38,7 +39,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             language.save()
             UserDefaults.standard.set(true, forKey: "didChooseFollowRole")
         }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(inputSourceChanged),
+            name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil)
         startController()
+    }
+
+    @objc private func inputSourceChanged() { refreshUI() }
+
+    private func triggerTitle(_ trigger: InternalTrigger) -> String {
+        if trigger == .legacy { return language.status(trigger.title) }
+        return text("微信 ", "WeType ") + trigger.title + text(" · 豆包 ", " · Doubao ") + trigger.title(for: .doubao)
     }
 
     private func startController() {
@@ -279,12 +289,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         followItem.submenu = roles
         menu.addItem(followItem)
 
-        if controller.shortcutMode == .weType {
+        if controller.shortcutMode == .dictation {
             let current = InternalTrigger.current
-            let entry = menu.addItem(withTitle: text("微信内部键：", "WeType Shortcut · ") + language.status(current.title), action: nil, keyEquivalent: "")
+            let entry = menu.addItem(withTitle: text("内部键 · ", "Shortcuts · ") + triggerTitle(current), action: nil, keyEquivalent: "")
             let choices = NSMenu()
             for key in InternalTrigger.allCases {
-                let item = choices.addItem(withTitle: language.status(key.title), action: #selector(selectTrigger(_:)), keyEquivalent: "")
+                let item = choices.addItem(withTitle: triggerTitle(key), action: #selector(selectTrigger(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = Int(key.rawValue)
                 item.state = current == key ? .on : .off
@@ -293,14 +303,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let details = NSMenu()
             let diagnostic = menu.addItem(withTitle: text("听写状态 · 左 ⌥ + 左 ⌘", "Dictation Status · Left ⌥ + Left ⌘"), action: nil, keyEquivalent: "")
             diagnostic.submenu = details
+            let selected = DictationProvider.current
+            let target = selected?.name(language) ?? text("请切换到微信或豆包", "Select WeType or Doubao")
             var lines = [
                 text("角色：", "Role · ") + label,
                 text("主机与接收端：", "Host and receiver · ") + (controller.follow?.connected == true ? text("已连接", "Connected") : text("未连接", "Disconnected")),
                 text("统一接管：", "Coordinated shortcut · ") + (current != .legacy && controller.tapEnabled ? text("开启", "On") : text("关闭", "Off")),
-                text("微信麦克风：", "WeType microphone · ") + (WeTypeShortcut.isListening.map { $0 ? text("使用中", "In use") : text("空闲", "Idle") } ?? text("状态未知", "Unknown")),
+                (current == .legacy ? text("兼容模式 · ", "Compatibility · ") : text("跟随本机输入法 · ", "Follow Input Source · ")) + target,
                 text("本机录音豆：", "Local recorder · ") + (controller.receiverOnly ? text("由主机管理", "Managed by host") : isStreaming ? text("录音中", "Recording") : text("未开流", "No stream")),
                 text("BlackHole：", "BlackHole · ") + (controller.bridgeReady ? text("就绪", "Ready") : text("不可用", "Unavailable"))
             ]
+            for provider in DictationProvider.allCases {
+                let state = provider.running ? (provider.isListening.map { $0 ? text("使用中", "In use") : text("空闲", "Idle") } ?? text("状态未知", "Unknown")) : text("未运行", "Not running")
+                lines.append(provider.name(language) + text("麦克风 · ", " microphone · ") + state)
+            }
             if let turns = controller.follow?.turns {
                 lines += [text("对端：", "Peer · ") + language.status(turns.peerStatus), text("预计目标：", "Next target · ") + language.status(turns.expected),
                           text("实际目标：", "Current target · ") + (turns.owner.map { language.status($0.title) } ?? text("无", "None")) + " · " + language.status(turns.phase.rawValue),
@@ -458,16 +474,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func selectTrigger(_ sender: NSMenuItem) {
         guard let n = sender.representedObject as? Int, let key = InternalTrigger(rawValue: UInt8(n)),
-              key != InternalTrigger.current, canChangeRole(), WeTypeShortcut.isListening == false else { return }
+              key != InternalTrigger.current, canChangeRole(), DictationProvider.allCases.allSatisfy({ $0.isListening == false }) else { return }
         let alert = NSAlert()
-        alert.messageText = text("微信输入法已设置为「" + key.title + "」？",
-                                 "Is WeType set to " + language.status(key.title) + "?")
-        alert.informativeText = text("请先在微信输入法的语音输入设置中录入同一组左侧按键。统一接管时两台 Mac 必须用不同的内部键。兼容模式需恢复左 ⌥ + 左 ⌘。", "Set the same left-side keys in WeType voice settings first. Coordinated dictation requires a different WeType shortcut on each Mac. For compatibility mode, use Left ⌥ + Left ⌘.")
+        alert.messageText = triggerTitle(key)
+        alert.informativeText = key == .legacy
+            ? text("兼容模式只支持微信。请先把微信语音快捷键恢复为左 ⌥ + 左 ⌘。", "Compatibility mode supports WeType only. Restore its shortcut to Left ⌥ + Left ⌘ first.")
+            : text("在使用的输入法中分别设置上方内部键，麦克风选 BlackHole 2ch。微信关闭按住说话，豆包使用免按模式，清空长按键。请将左 ⌥ + 左 ⌘ 留给 BeanMic。两台 Mac 选择不同组。", "Set the shortcuts above in the IMEs you use. Choose BlackHole 2ch. Use toggle mode in WeType and hands-free mode in Doubao with no hold shortcut. Reserve Left ⌥ + Left ⌘ for BeanMic. Choose different sets on the two Macs.")
         alert.addButton(withTitle: text("已设置，切换", "Confirm and Switch"))
         alert.addButton(withTitle: text("取消", "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn, canChangeRole() else { return }
-        UserDefaults.standard.set(n, forKey: InternalTrigger.preference)
         controller.stop()
+        UserDefaults.standard.set(n, forKey: InternalTrigger.preference)
         controller = BeanController()
         startController()
     }

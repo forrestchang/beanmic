@@ -8,7 +8,7 @@ import IOKit.hidsystem
 @Test func weTypeLeftModifiersOnly() throws {
     let source = try #require(CGEventSource(stateID: .privateState))
     let base: CGEventFlags = .maskAlphaShift
-    let chord = WeTypeShortcut.events(source: source, base: base)
+    let chord = DictationShortcut.events(source: source, base: base)
     #expect(chord.count == 4)
     #expect(chord.allSatisfy { $0.type == .flagsChanged })
     #expect(chord.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [58, 55, 55, 58])
@@ -21,7 +21,7 @@ import IOKit.hidsystem
 @Test func weTypePairsOnlyItsOwnStartsAndStops() {
     var listening: Bool? = false
     var count = 0
-    var shortcut = WeTypeShortcut(listening: { listening }, post: { count += 1; return true })
+    var shortcut = DictationShortcut(listening: { listening }, post: { _ in count += 1; return true })
     shortcut.finish() // A recording that predates BeanMic.
     #expect(count == 0)
     shortcut.start()
@@ -42,11 +42,11 @@ import IOKit.hidsystem
 
 @Test func weTypeDoesNotRestartAfterManualStopOrFailedStart() {
     var count = 0
-    var shortcut = WeTypeShortcut(listening: { false }, post: { count += 1; return true })
+    var shortcut = DictationShortcut(listening: { false }, post: { _ in count += 1; return true })
     shortcut.start()
     shortcut.finish() // Already stopped with the keyboard.
     #expect(count == 1)
-    var denied = WeTypeShortcut(listening: { nil }, post: { count += 1; return false })
+    var denied = DictationShortcut(listening: { nil }, post: { _ in count += 1; return false })
     denied.start()
     denied.finish()
     #expect(count == 2)
@@ -100,19 +100,19 @@ import IOKit.hidsystem
 @Test func spaceCommitUsesKeyEventEvenWithStaleSessionCommand() throws {
     let staleSession: CGEventFlags = [.maskCommand, CGEventFlags(rawValue: UInt64(NX_DEVICELCMDKEYMASK))]
     let spaceFlags: CGEventFlags = [.maskNonCoalesced, .maskAlphaShift]
-    #expect(WeTypeShortcut.commitBase(for: staleSession) == nil)
+    #expect(DictationShortcut.commitBase(for: staleSession) == nil)
     var keys = DictationGesture()
     let action = keys.handle(.keyDown, key: CGKeyCode(kVK_Space), flags: spaceFlags,
                              repeatKey: false, listening: true, preferRemote: { false })
     #expect(action == .commit)
-    let base = try #require(WeTypeShortcut.commitBase(for: spaceFlags))
+    let base = try #require(DictationShortcut.commitBase(for: spaceFlags))
     #expect(base == .maskAlphaShift)
     let source = try #require(CGEventSource(stateID: .privateState))
-    let events = WeTypeShortcut.events(source: source, base: base)
+    let events = DictationShortcut.events(source: source, base: base)
     #expect(events.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [58, 55, 55, 58])
     #expect(events.last?.flags == .maskAlphaShift)
     for flag: CGEventFlags in [.maskCommand, .maskControl, .maskShift, .maskAlternate, .maskSecondaryFn] {
-        #expect(WeTypeShortcut.commitBase(for: flag) == nil)
+        #expect(DictationShortcut.commitBase(for: flag) == nil)
     }
 }
 
@@ -140,4 +140,69 @@ import IOKit.hidsystem
     start.shortcut(now: 8.1)
     #expect(start.observe(false, now: 8.2) == false)
     #expect(start.observe(true, now: 8.3) == false)
+}
+
+@Test func followOnlyRecognizedKeyboardInputSources() {
+    #expect(ShortcutMode(rawValue: "wetype_left_option_command") == .dictation)
+    #expect(DictationProvider(rawValue: "com.tencent.inputmethod.wetype") == .weType)
+    #expect(DictationProvider(rawValue: "com.bytedance.inputmethod.doubaoime") == .doubao)
+    #expect(DictationProvider(rawValue: "com.bytedance.inputmethod.doubaoime.settings") == nil)
+    #expect(DictationProvider(rawValue: "com.apple.keylayout.ABC") == nil)
+    for slot in [InternalTrigger.nine, .eight] {
+        #expect(DictationProvider.target(for: slot, selected: nil) == nil)
+        for provider in DictationProvider.allCases {
+            #expect(DictationProvider.target(for: slot, selected: provider) == provider)
+        }
+    }
+    #expect(DictationProvider.target(for: .legacy, selected: nil) == .weType)
+}
+
+@Test func distinctShortcutsAcrossBothMacsAndBothIMEs() throws {
+    let source = try #require(CGEventSource(stateID: .privateState))
+    var keys = Set<Int64>()
+    for (slot, ime, digit) in [(InternalTrigger.nine, DictationProvider.weType, kVK_ANSI_9),
+                               (.nine, .doubao, kVK_ANSI_7), (.eight, .weType, kVK_ANSI_8),
+                               (.eight, .doubao, kVK_ANSI_6)] {
+        let events = slot.events(source: source, base: [], provider: ime)
+        #expect(events.map(\.type) == [.flagsChanged,.flagsChanged,.keyDown,.keyUp,.flagsChanged,.flagsChanged])
+        #expect(events.map { Int($0.getIntegerValueField(.keyboardEventKeycode)) } ==
+                [kVK_Control, kVK_Shift, digit, digit, kVK_Shift, kVK_Control])
+        #expect(events.allSatisfy { $0.getIntegerValueField(.eventSourceUserData) == HotkeyManager.syntheticTag })
+        #expect(events.last?.flags == [])
+        keys.insert(events[2].getIntegerValueField(.keyboardEventKeycode))
+    }
+    #expect(keys.count == 4)
+    #expect(InternalTrigger.legacy.events(source: source, base: [], provider: .doubao).isEmpty)
+}
+
+@Test func oneSentenceKeepsItsProviderThroughSourceSwitch() {
+    for ime in DictationProvider.allCases {
+        let next: DictationProvider = ime == .weType ? .doubao : .weType
+        var route = DictationRoute()
+        #expect(route.permits(.start, selected: ime, active: false, otherBusy: false, legacy: false, now: 1))
+        route.posted(ime, stopping: false, now: 1)
+        route.observe(ime, active: false, now: 1.1)
+        #expect(!route.permits(.start, selected: next, active: false, otherBusy: false, legacy: false, now: 1.2))
+        route.observe(ime, active: true, now: 1.3)
+        route.observe(next, active: false, now: 2)
+        #expect(route.owner == ime)
+        #expect(route.permits(.finish, selected: next, active: true, otherBusy: false, legacy: false, now: 2))
+        route.posted(ime, stopping: true, now: 2)
+        #expect(!route.permits(.finish, selected: next, active: true, otherBusy: false, legacy: false, now: 2.1))
+        route.observe(ime, active: false, now: 2.3)
+        #expect(route.owner == nil)
+        #expect(!route.permits(.finish, selected: next, active: false, otherBusy: false, legacy: false, now: 3))
+        #expect(route.permits(.start, selected: next, active: false, otherBusy: false, legacy: false, now: 3))
+    }
+}
+
+@Test func skipConflictsAndReleaseFailedStartWithoutRetry() {
+    var route = DictationRoute()
+    #expect(!route.permits(.start, selected: nil, active: false, otherBusy: false, legacy: false, now: 0))
+    #expect(!route.permits(.start, selected: .doubao, active: false, otherBusy: true, legacy: false, now: 0))
+    #expect(!route.permits(.start, selected: .weType, active: nil, otherBusy: false, legacy: false, now: 0))
+    route.posted(.doubao, stopping: false, now: 1)
+    route.observe(.doubao, active: false, now: 3)
+    #expect(route.owner == nil)
+    #expect(!route.permits(.finish, selected: .weType, active: false, otherBusy: false, legacy: false, now: 3))
 }

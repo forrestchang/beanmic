@@ -125,7 +125,7 @@ final class DictationKeys {
                 let consume = MainActor.assumeIsolated { owner.consume(type, event) }
                 return consume ? nil : Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            Log.write("微信按键监听失败，请检查辅助功能权限")
+            Log.write("听写按键监听失败，请检查辅助功能权限")
             return
         }
         tap = port
@@ -137,7 +137,7 @@ final class DictationKeys {
         poll.setEventHandler { [weak self] in self?.sample() }
         timer = poll
         poll.resume()
-        Log.write("微信听写按键监听已启用")
+        Log.write("听写按键监听已启用")
     }
 
     func stop() {
@@ -150,7 +150,7 @@ final class DictationKeys {
     }
 
     private func sample() {
-        guard let active = WeTypeShortcut.isListening else { return }
+        guard let active = DictationShortcut.isListening else { return }
         lastSample = now
         guard let manual = detection.observe(active, now: lastSample) else { return }
         if !active { gesture.ended() }
@@ -198,12 +198,12 @@ final class DictationKeys {
             let flags = event.flags
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.tap != nil else { return }
-                guard self.listening, MacActivity.unlocked, WeTypeShortcut.isListening == true,
-                      WeTypeShortcut.commit(plainKeyFlags: flags) else {
+                guard self.listening, MacActivity.unlocked, DictationShortcut.isListening == true,
+                      DictationShortcut.commit(plainKeyFlags: flags) else {
                     self.gesture.ended()
                     return
                 }
-                // If WeType did not accept the chord, let the user retry.
+                // If the input method did not accept the chord, let the user retry.
                 // Never retry automatically, as that can reopen the IME.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                     self?.gesture.ended()
