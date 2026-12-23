@@ -19,23 +19,25 @@ private final class PairingField: NSSecureTextField {
 
 @MainActor
 enum FollowSetup {
+    private static var text: (String, String) -> String { InterfaceLanguage.selected().text }
+
     static func configure(_ role: FollowRole) -> FollowConfig? {
         let alert = NSAlert()
         switch role {
         case .standalone:
-            alert.messageText = "关闭自动跟随并删除本机配对码？"
-            alert.informativeText = "BeanMic 将恢复原来的快捷键设置并直接连接录音豆。"
-            alert.addButton(withTitle: "关闭并忘记配对")
+            alert.messageText = text("关闭自动跟随并删除本机配对码？", "Turn off Auto Follow and forget the pairing code?")
+            alert.informativeText = text("BeanMic 将恢复原来的快捷键设置并直接连接录音豆。", "BeanMic will restore the previous shortcuts and connect directly to the recorder.")
+            alert.addButton(withTitle: text("关闭并忘记配对", "Turn Off and Forget"))
         case .host:
-            alert.messageText = "将这台 Mac 设为主机？"
-            alert.informativeText = "主机通过蓝牙连接录音豆。每次开始录音时，最近操作的 Mac 会收到音频并触发微信输入法（左 ⌥ + 左 ⌘）。配对码会重新生成，旧配对将失效。"
-            alert.addButton(withTitle: "生成配对码")
+            alert.messageText = text("将这台 Mac 设为主机？", "Use this Mac as the host?")
+            alert.informativeText = text("主机通过蓝牙连接录音豆。每次开始录音时，最近操作的 Mac 会收到音频并触发微信输入法（左 ⌥ + 左 ⌘）。配对码会重新生成，旧配对将失效。", "The host connects to the recorder over Bluetooth. The most recently used Mac receives audio and starts WeType. A new pairing code will replace the old one.")
+            alert.addButton(withTitle: text("生成配对码", "Generate Pairing Code"))
         case .receiver:
-            alert.messageText = "输入主机上的配对码"
-            alert.informativeText = "请只与自己的主机配对。此 Mac 会发送键鼠空闲时长，接收音频并调用微信输入法（左 ⌥ + 左 ⌘）。两台 Mac 都需要 BlackHole 2ch。"
+            alert.messageText = text("输入主机上的配对码", "Enter the host’s pairing code")
+            alert.informativeText = text("请只与自己的主机配对。此 Mac 会发送键鼠空闲时长，接收音频并调用微信输入法（左 ⌥ + 左 ⌘）。两台 Mac 都需要 BlackHole 2ch。", "Only pair with your own host. This Mac shares activity timing, receives audio, and starts WeType. Both Macs need BlackHole 2ch.")
             let field = PairingField(frame: NSRect(x: 0, y: 0, width: 380, height: 26))
-            field.placeholderString = "粘贴 32 位配对码，可包含连字符"
-            let smart = NSButton(checkboxWithTitle: "智能独立模式 · 主机离线时用蓝牙直连录音豆", target: nil, action: nil)
+            field.placeholderString = text("粘贴 32 位配对码，可包含连字符", "Paste a 32-digit code with or without hyphens")
+            let smart = NSButton(checkboxWithTitle: text("智能独立模式 · 主机离线时用蓝牙直连录音豆", "Smart Standalone · Use Bluetooth when the host is offline"), target: nil, action: nil)
             smart.state = .on
             let stack = NSStackView(views: [field, smart])
             stack.orientation = .vertical
@@ -45,17 +47,17 @@ enum FollowSetup {
             stack.frame.size = stack.fittingSize
             alert.accessoryView = stack
             alert.window.initialFirstResponder = field
-            alert.addButton(withTitle: "连接")
-            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: text("连接", "Connect"))
+            alert.addButton(withTitle: text("取消", "Cancel"))
             while alert.runModal() == .alertFirstButtonReturn {
                 if let key = PairingKey(code: field.stringValue) {
                     return FollowConfig(role: role, key: key, smartStandalone: smart.state == .on)
                 }
-                alert.messageText = "配对码格式不正确，请重新输入"
+                alert.messageText = text("配对码格式不正确，请重新输入", "Invalid pairing code. Try again.")
             }
             return nil
         }
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: text("取消", "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         if role == .standalone { return .off }
         let key = PairingKey()
@@ -63,38 +65,18 @@ enum FollowSetup {
         return FollowConfig(role: role, key: key)
     }
 
-    static func confirmRecorder(_ choices: [(id: UUID, name: String, rssi: Int)], replacing: Bool) -> UUID? {
-        guard !choices.isEmpty else { return nil }
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = replacing ? "上次的蓝牙标识已找不到，请确认录音豆" : "首次蓝牙直连，请确认录音豆"
-        alert.informativeText = "只选择你能确认的设备。信号强度仅供参考。如无法确定，请取消，稍后点「重新连接」。连接成功后才会更新本机记录。"
-        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 350, height: 26))
-        if choices.count > 1 { picker.addItem(withTitle: "请选择自己的录音豆…") }
-        for (index, item) in choices.enumerated() {
-            let name = item.name.isEmpty ? "soundcore Work" : item.name
-            picker.addItem(withTitle: "\(index+1). \(name) · …\(item.id.uuidString.suffix(6)) · \(item.rssi) dBm")
-            picker.lastItem?.representedObject = item.id
-        }
-        alert.accessoryView = picker
-        alert.addButton(withTitle: "连接并记住").keyEquivalent = ""
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        return picker.selectedItem?.representedObject as? UUID
-    }
-
     static func show(_ key: PairingKey) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "在另一台 Mac 上选择「接收端」"
-        alert.informativeText = "输入下方配对码即可在同一局域网自动连接。请妥善保管，复制后记得清除剪贴板。"
+        alert.messageText = text("在另一台 Mac 上选择「接收端」", "Select Receiver on your other Mac")
+        alert.informativeText = text("输入下方配对码即可在同一局域网自动连接。请妥善保管，复制后记得清除剪贴板。", "Enter this code on the other Mac to connect over the same local network. Keep it private and clear the clipboard after use.")
         let field = NSTextField(labelWithString: key.code)
         field.font = .monospacedSystemFont(ofSize: 15, weight: .medium)
         field.isSelectable = true
         field.sizeToFit()
         alert.accessoryView = field
-        alert.addButton(withTitle: "完成")
-        alert.addButton(withTitle: "复制配对码")
+        alert.addButton(withTitle: text("完成", "Done"))
+        alert.addButton(withTitle: text("复制配对码", "Copy Pairing Code"))
         if alert.runModal() == .alertSecondButtonReturn {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(key.code, forType: .string)

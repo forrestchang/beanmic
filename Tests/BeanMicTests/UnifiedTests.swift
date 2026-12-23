@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import AppKit
+import AVFoundation
 import Testing
 import Carbon
 @testable import BeanMic
@@ -10,8 +11,8 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
 
 @Test func turnWireRolesAndValidation() {
     let requests: [TurnPacket] = [.presence(ready(123)), .request(42,91), .space(75), .result(21,.failed),
-                                  .bluetooth(.networkOnly), .bluetooth(.smart), .bluetooth(.direct)]
-    let replies: [TurnPacket] = [.state(5,.host),.state(4,nil),.finish(88),.grant(UInt64.max)]
+                                  .builtInAvailable(true), .builtInAvailable(false), .bluetooth(.networkOnly), .bluetooth(.smart), .bluetooth(.direct)]
+    let replies: [TurnPacket] = [.state(5,.host),.state(4,nil),.finish(88),.grant(UInt64.max),.grantBuiltIn(11),.switchToRecorder(11)]
     for packet in requests + replies {
         let role: FollowRole = requests.contains(packet) ? .host : .receiver
         let payload = FollowPacket.turn(packet).wire.dropFirst(2)
@@ -21,6 +22,7 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
         #expect(FollowPacket(payload:payload + Data([0]),for:role) == nil)
     }
     #expect(TurnPacket(Data([10,2,1,3,0,99]),role:.host) == nil)
+    #expect(TurnPacket(Data([19,2]),role:.host) == nil)
     #expect(TurnPacket(Data([18,3]),role:.host) == nil)
     #expect(TurnPacket(Data([17,0])+Data(repeating:0,count:8),role:.host) == nil)
 }
@@ -253,4 +255,129 @@ private func ready(_ click: UInt32, _ focused: Bool = true, mic: Bool = false) -
     host.request()
     host.tick()
     #expect(!mic && !host.busy && posts == 2)
+}
+
+@Test func builtInExcludesVirtualAndExternalDevices() {
+    for transport in [kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeUSB,
+                      kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeAggregate] {
+        #expect(!BuiltInMicrophone.eligible(transport: Int32(transport), connected: true))
+    }
+    let physical = Int32(kAudioDeviceTransportTypeBuiltIn)
+    #expect(BuiltInMicrophone.eligible(transport: physical, connected: true))
+    #expect(!BuiltInMicrophone.eligible(transport: physical, connected: false))
+}
+
+@Test @MainActor func idleBuiltInOnlyForSelectedReceiver() throws {
+    let p = Pair()
+    p.start()
+    p.host.sourceOpen = false
+    var frame: (() -> Bool)?
+    var stops = 0
+    p.guest.builtInEnabled = true
+    p.guest.startBuiltIn = { frame = $0; return true }
+    p.guest.stopBuiltIn = { stops += 1 }
+    p.host.request()
+    p.advance()
+    #expect(frame == nil && !p.host.busy)
+    p.host.packet(.builtInAvailable(true))
+    p.select = .host
+    p.host.request()
+    p.advance()
+    #expect(frame == nil && !p.host.busy)
+    p.select = .receiver
+    p.guest.request()
+    p.host.request()
+    p.advance()
+    let first = try #require(frame)
+    #expect(!p.guestMic && p.guest.usingBuiltIn && !p.hostMic)
+    #expect(first())
+    p.advance()
+    #expect(p.guestMic && p.host.remoteActive)
+    p.host.space()
+    p.guest.space()
+    p.advance()
+    #expect(!p.guestMic && !first() && stops == 1 && p.hostEvents == 0 && p.guestEvents == 2)
+    p.advance(1)
+    p.guest.request()
+    p.pump()
+    p.advance()
+    #expect(!first() && !p.guestMic)
+    p.advance(3)
+    #expect(!p.guest.busy && !p.host.busy && stops == 2 && !p.guestMic)
+}
+
+@Test @MainActor func directBuiltInSwitchesWithoutRetoggling() throws {
+    let p = Pair()
+    let g = p.guest
+    g.clock = { [unowned p] in p.time }
+    g.setDirect(true)
+    g.builtInEnabled = true
+    var frame: (() -> Bool)?
+    var stops = 0
+    g.startBuiltIn = { frame = $0; return true }
+    g.stopBuiltIn = { stops += 1 }
+    p.advance(1)
+    g.request()
+    p.advance()
+    try #require(frame?() == true)
+    p.advance()
+    #expect(p.guestMic && g.usingBuiltIn)
+    g.sourceOpen = true
+    #expect(g.recorderStarted())
+    #expect(!g.usingBuiltIn && stops == 1 && frame?() == false)
+    p.advance(2)
+    #expect(p.guestMic && p.guestEvents == 1)
+    g.space()
+    p.advance()
+    #expect(!p.guestMic && p.guestEvents == 2)
+}
+
+@Test @MainActor func captureUnavailableOrLostClosesOnlyOwnedTurn() {
+    let p = Pair()
+    let g = p.guest
+    g.clock = { [unowned p] in p.time }
+    g.setDirect(true)
+    g.builtInEnabled = true
+    p.advance(1)
+    g.request()
+    p.advance()
+    #expect(!g.busy && p.guestEvents == 0)
+    g.startBuiltIn = { $0() }
+    p.advance(1)
+    g.request()
+    p.advance()
+    #expect(p.guestMic)
+    p.advance(2)
+    #expect(!p.guestMic && !g.busy && p.guestEvents == 2)
+}
+
+@Test func unreadableSerialCannotBeSelected() {
+    for invalid in ["", "abcdef", "invalid-serial01", "abcdefghijklmn!?", "0123456789abcdef00"] {
+        #expect(RecorderIdentity(id: UUID(), serial: invalid) == nil)
+    }
+}
+
+@Test func captureCopiesRealMonoSamplesAndRejectsWrongRate() throws {
+    for rate: Double in [48000, 44100] {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1))
+        let audio = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128))
+        audio.frameLength = 128
+        audio.floatChannelData?[0][42] = 0.375
+        var sample: CMSampleBuffer?
+        let status = CMAudioSampleBufferCreateWithPacketDescriptions(allocator: kCFAllocatorDefault,
+            dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+            formatDescription: format.formatDescription, sampleCount: 128, presentationTimeStamp: .zero,
+            packetDescriptions: nil, sampleBufferOut: &sample)
+        try #require(status == noErr)
+        let buffer = try #require(sample)
+        let attached = CMSampleBufferSetDataBufferFromAudioBufferList(buffer, blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil, flags: 0, bufferList: audio.audioBufferList)
+        try #require(attached == noErr)
+        try #require(CMSampleBufferSetDataReady(buffer) == noErr)
+        let output = BuiltInMicrophone.convert(buffer)
+        if rate == 48000 {
+            #expect(output?.frameLength == 128)
+            #expect(output?.floatChannelData?[0][42] == 0.375)
+        } else { #expect(output == nil) }
+    }
 }

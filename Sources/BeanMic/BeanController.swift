@@ -35,6 +35,7 @@ final class BeanController {
     enum ConnectionState: Equatable {
         case idle
         case searching
+        case readingSerial(Int, Int)
         case connecting
         case ready
         case failed(String)
@@ -126,9 +127,41 @@ final class BeanController {
     private var streamRefusedCode: UInt8?
     private(set) var streamStalled: Bool = false { didSet { onChange?() } }
 
+    private var currentProbe: RecorderProbe?
+    private var currentPicker: RecorderPicker?
+    private var pendingChoice: RecorderIdentity?
+    private func cancelDiscovery() {
+        currentPicker?.dismiss()
+        currentPicker = nil
+        currentProbe?.link.retire()
+        currentProbe = nil
+        pendingChoice = nil
+    }
+
+    let recorders: RecorderPreferences
+    var pinnedSerial: String? { recorders.selected }
+
+    func toggleSerialSync() {
+        guard !busy, follow?.config.role == .receiver else { return }
+        let before = pinnedSerial
+        recorders.setSyncEnabled(!recorders.syncEnabled)
+        follow?.updateSerialSubscription()
+        if before != pinnedSerial { reconnectNow() }
+        onChange?()
+    }
+
+    func forgetRecorderIdentity() {
+        guard !busy else { return }
+        recorders.forgetLocal()
+        follow?.recorderChanged()
+        reconnectNow()
+        onChange?()
+    }
+
     private let lastDeviceURL = Log.dir.appendingPathComponent("last-device.txt")
 
     init(config: FollowConfig = .load()) {
+        recorders = RecorderPreferences(config: config)
         follow = FollowSession(config: config, audio: audio, preset: InternalTrigger.current)
         let savedMode = UserDefaults.standard.string(forKey: "shortcutMode")
         shortcutMode = follow == nil ? (savedMode.flatMap(ShortcutMode.init(rawValue:)) ?? .none) : .weType
@@ -188,6 +221,7 @@ final class BeanController {
             self.follow?.listeningChanged(active, manual: manual)
         }
         updateFnWatcher()
+        follow?.recorderPreferences = recorders
         follow?.start()
         if !receiverOnly { startBluetooth() }
     }
@@ -198,6 +232,10 @@ final class BeanController {
         self.link = link
         Log.write("开始本机蓝牙连接")
         updateFnWatcher()
+        startConnectLoop()
+    }
+
+    private func watchConnection(_ link: Link) {
         link.sync {
             link.logHandler = { Log.write("BLE: \($0)") }
             link.onDisconnect = { [weak self, weak link] in
@@ -207,12 +245,12 @@ final class BeanController {
                 }
             }
         }
-        startConnectLoop()
     }
 
     private func releaseBluetooth() {
         guard let link else { return }
         self.link = nil
+        cancelDiscovery()
         streamGeneration += 1
         stopWatchdog()
         batteryPollTask?.cancel()
@@ -260,7 +298,9 @@ final class BeanController {
         streamRefusedNote = nil
         authStatusSummary = nil
         session = nil
-        link.dropConnection()
+        cancelDiscovery()
+        link.retire()
+        self.link = Link()
         connectTask?.cancel()
         connectTask = nil
         startConnectLoop()
@@ -369,90 +409,125 @@ final class BeanController {
         }
     }
 
-    private func connectOnce(using link: Link) async throws {
-        connectionState = .searching
+    private func verifyDiscovery(_ scanner: Link) throws {
+        try Task.checkCancellation()
+        guard self.link === scanner, !stopped, !receiverOnly else { throw CancellationError() }
+        guard MacActivity.unlocked, follow?.direct != true || follow?.connected == false else {
+            throw LinkError.missing("等待独立连接")
+        }
+    }
 
-        var target: CBPeripheral?
+    /// Read status only. Keep a connection exclusively when the serial matches
+    /// the user's choice. Release every other candidate before showing the picker.
+    private func identify(_ id: UUID, expected: String?, scanner: Link, cached: Bool = false) async throws -> RecorderIdentity? {
+        try verifyDiscovery(scanner)
+        let probe = RecorderProbe()
+        currentProbe = probe
+        var retained = false
+        defer {
+            if !retained {
+                probe.link.retire()
+                if currentProbe === probe { currentProbe = nil }
+            }
+        }
+        let result = try? await probe.identify(id, cached: cached)
+        try verifyDiscovery(scanner)
+        retained = result?.matches(expected) == true
+        return result
+    }
 
-        let direct = follow?.direct == true
+    private func findRecorder(using scanner: Link) async throws -> RecorderIdentity {
         let known = (try? String(contentsOf: lastDeviceURL, encoding: .utf8))
             .flatMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        let connected = link.retrieveConnected()
-        if let p = connected.first(where: { !direct || $0.identifier == known }) {
-            Log.write("发现系统已连接的录音豆")
-            target = p
-        }
-
-        if target == nil, let uuid = known, let p = link.retrieve(uuid) {
+        let wanted = pendingChoice?.serial ?? pinnedSerial
+        if let wanted, let hint = pendingChoice?.id ?? known {
             connectionState = .connecting
-            Log.write("尝试直连上次设备：\(uuid.uuidString)")
-            do {
-                try await link.connect(p, timeout: 6, scanAssist: true)
-                target = p
-            } catch {
-                Log.write("直连上次设备失败：\(error)，改走扫描")
-                target = nil
+            if let match = try await identify(hint, expected: wanted, scanner: scanner, cached: true), match.matches(wanted) {
+                return match
             }
         }
 
-        // 主动 BLE 扫描
-        try Task.checkCancellation()
-        if target == nil {
-            Log.write("正在扫描录音豆（6 秒）…")
-            let found = await link.scan(seconds: 6)
-            try Task.checkCancellation()
-            Log.write("扫描到 \(found.count) 个候选设备：" + found.map { "\($0.name) rssi=\($0.rssi) match=\($0.serviceMatch)" }.joined(separator: ", "))
-            let matches = found.filter { $0.serviceMatch }
-            let chosen: Discovered?
-            if direct {
-                guard follow?.connected == false, MacActivity.unlocked else {
-                    throw LinkError.missing("等待独立连接")
+        while true {
+            try verifyDiscovery(scanner)
+            connectionState = .searching
+            let nearby = await scanner.scan(seconds: 9)
+            try verifyDiscovery(scanner)
+            // Some firmware advertises the service in service data only.
+            // Filter the results after scanning to include those advertisements.
+            var ids = scanner.retrieveConnected().map(\.identifier)
+            ids += nearby.filter(\.serviceMatch).map { $0.peripheral.identifier }
+            var seen = Set<UUID>()
+            var found: [RecorderIdentity] = []
+            var unavailable = 0
+            let unique = ids.filter { seen.insert($0).inserted }
+            for (index, id) in unique.enumerated() {
+                connectionState = .readingSerial(index + 1, unique.count)
+                guard let device = try await identify(id, expected: wanted, scanner: scanner) else {
+                    unavailable += 1
+                    continue
                 }
-                let ids = matches.map { $0.peripheral.identifier }
-                let selected = DirectRecorder.select(known: known, candidates: ids) {
-                    FollowSetup.confirmRecorder(matches.map {
-                        ($0.peripheral.identifier, $0.name, $0.rssi)
-                    }, replacing: known != nil)
-                }
-                // The modal dialog runs a nested event loop. A host may have
-                // returned, or this connection attempt may have been retired.
-                try Task.checkCancellation()
-                guard follow?.connected == false, MacActivity.unlocked, self.link === link else {
-                    throw LinkError.missing("等待独立连接")
-                }
-                if selected == nil && !matches.isEmpty {
-                    connectionState = .failed("未确认录音豆，点「重新连接」重试")
-                    throw CancellationError()
-                }
-                chosen = matches.first { $0.peripheral.identifier == selected }
-            } else {
-                chosen = matches.first ?? found.first
+                if device.matches(wanted) { return device }
+                found.append(device)
             }
-            guard let chosen else {
-                throw LinkError.missing("未发现录音豆（请确认录音豆不在充电盒里或按一下机身按键唤醒）")
+            if wanted != nil {
+                // Never replace a saved recorder just because another one is nearby.
+                throw LinkError.missing("已选择的录音豆")
             }
-            if !chosen.name.isEmpty { deviceName = chosen.name }
-            target = chosen.peripheral
+            guard !ids.isEmpty else { throw LinkError.missing("录音豆") }
+            try verifyDiscovery(scanner)
+            let picker = RecorderPicker(found: found, unavailable: unavailable)
+            currentPicker = picker
+            let choice = picker.show()
+            if currentPicker === picker { currentPicker = nil }
+            try verifyDiscovery(scanner)
+            switch choice {
+            case .refresh: continue
+            case .cancel:
+                connectionState = .failed("未确认录音豆，点「重新连接」重试")
+                throw CancellationError()
+            case .selected(let device):
+                pendingChoice = device
+                connectionState = .connecting
+                // The device might have changed address while the dialog was open.
+                guard let verified = try await identify(device.id, expected: device.serial, scanner: scanner),
+                      verified.matches(device.serial) else { throw LinkError.missing("已选择的录音豆") }
+                return verified
+            }
         }
+    }
 
-        guard let peripheral = target else { throw LinkError.missing("录音豆") }
-
-        if !link.sync({ link.isConnected }) {
-            connectionState = .connecting
-            try await link.connect(peripheral, timeout: 15, scanAssist: true)
+    private func connectOnce(using scanner: Link) async throws {
+        let selected = try await findRecorder(using: scanner)
+        guard let probe = currentProbe else { throw CancellationError() }
+        let link = probe.link
+        defer {
+            if currentProbe === probe {
+                currentProbe = nil
+                link.retire()
+            }
         }
-
-        try Task.checkCancellation()
         _ = await link.waitForWriteLimit(timeout: 2)
-        try Task.checkCancellation()
-        if let name = peripheral.name, !name.isEmpty { deviceName = name }
-
+        try verifyDiscovery(scanner)
+        guard selected.matches(pendingChoice?.serial ?? pinnedSerial), link.sync({ link.isConnected }) else {
+            throw LinkError.disconnected
+        }
         let s = D3200Session(link: link)
-        Log.write("开始 ECDH 握手…")
+        Log.write("序列号已核对，开始 ECDH 握手…")
         try await s.handshake()
-        try Task.checkCancellation()
+        try verifyDiscovery(scanner)
+        watchConnection(link)
+        guard link.sync({ link.isConnected }) else { throw LinkError.disconnected }
+        currentProbe = nil
+        self.link = link
+        scanner.retire()
         Log.write("ECDH 握手成功")
-        try? peripheral.identifier.uuidString.write(to: lastDeviceURL, atomically: true, encoding: .utf8)
+        if pendingChoice != nil {
+            UserDefaults.standard.set(selected.serial, forKey: RecorderIdentity.preference)
+            pendingChoice = nil
+            follow?.recorderChanged()
+        }
+        try? selected.id.uuidString.write(to: lastDeviceURL, atomically: true, encoding: .utf8)
+        if let name = link.retrieve(selected.id)?.name, !name.isEmpty { deviceName = name }
         recordAuthStatus(from: s)
 
         if s.authResult == .ok {
@@ -560,6 +635,8 @@ final class BeanController {
         streamRefusedNote = nil
         authStatusSummary = nil
         session = nil
+        link?.retire()
+        link = Link()
         connectionState = .searching
         connectTask?.cancel()
         connectTask = nil

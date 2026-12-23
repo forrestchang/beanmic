@@ -27,6 +27,13 @@ final class DictationCoordinator {
     }
     var remoteActive: Bool { owner != nil && owner != here && phase == .active }
     var sourceOpen = false
+    var builtInEnabled = false
+    var startBuiltIn: (@escaping () -> Bool) -> Bool = { _ in false }
+    var stopBuiltIn: () -> Void = {}
+    private var peerBuiltIn = false
+    private(set) var usingBuiltIn = false
+    private var frameDeadline = Double.infinity
+    private var localBuiltIn: Bool { usingBuiltIn && owner == here }
     var deferStart: () -> Bool = { false }
     private var peerPreset: UInt8?
     private var peer: (Presence,TimeInterval)?
@@ -54,7 +61,7 @@ final class DictationCoordinator {
     var peerStatus: String {
         if !online { return "离线" }
         guard let peerPreset else { return "未协商 · 请两端升级并开启接管" }
-        return "1.3.x · v2 · " + (compatible ? "兼容" : peerPreset == 0 ? "对端未开启" : "内部键冲突")
+        return "v2 · " + (compatible ? "兼容" : peerPreset == 0 ? "对端未开启" : "内部键冲突")
     }
     var expected: String {
         guard leader else { return "由主机决定" }
@@ -93,6 +100,7 @@ final class DictationCoordinator {
     func disconnect() {
         online = false
         peerPreset = nil
+        peerBuiltIn = false
         peer = nil
         lastGrant = 0
         lastRequest = 0
@@ -132,7 +140,6 @@ final class DictationCoordinator {
     }
 
     private func receiveIntent(_ source: String) {
-        guard sourceOpen else { log("请先开启录音豆"); return }
         guard clock() >= orphanUntil else { log("等待前一次触发收尾"); return }
         guard clock() >= cooldown, pending == nil else { log("合并重复请求 · " + source); return }
         if owner != nil {
@@ -140,6 +147,7 @@ final class DictationCoordinator {
             else { log("忽略重复请求 · " + source) }
             return
         }
+        guard sourceOpen || (direct ? builtInEnabled : peerBuiltIn) else { log("请先开启录音豆"); return }
         guard !deferStart() else { log("等待主机让出蓝牙，暂不启动新听写"); return }
         guard direct || !online || compatible else { log("双机接管未就绪，禁止触发"); return }
         pending = (clock(),source)
@@ -155,6 +163,7 @@ final class DictationCoordinator {
     func finish() {
         pending = nil
         guard let owner, phase == .active || phase == .starting else { return }
+        if localBuiltIn && !ownsTrigger { complete(.failed); return }
         let starting = phase == .starting
         phase = .stopping
         deadline = clock()+2
@@ -189,6 +198,7 @@ final class DictationCoordinator {
         if case .state(let n,_) = p { pairedRevision = n }
         if direct { return }
         switch p {
+        case .builtInAvailable(let enabled) where role == .host: peerBuiltIn = enabled
         case .presence(let value) where leader: peer = (value,clock())
         case .request(let n,let seen) where leader:
             guard n > lastRequest else { log("重复请求 \(n)"); return }
@@ -198,7 +208,8 @@ final class DictationCoordinator {
         case .space(let id) where leader && id == epoch && owner == .host: finish()
         case .state(let n,let target) where !leader && n >= epoch:
             guard n != epoch || owner == target || epoch == 0 else { return }
-            if ownsTrigger && n > epoch { interrupt() }
+            if n == epoch && owner != nil { return }
+            if (ownsTrigger || localBuiltIn) && n > epoch { interrupt() }
             epoch = n
             owner = target
             phase = target == nil ? .idle : .starting
@@ -207,6 +218,12 @@ final class DictationCoordinator {
         case .grant(let n) where !leader && n == epoch && n > lastGrant && owner == .receiver:
             lastGrant = n
             execute()
+        case .grantBuiltIn(let n) where !leader && n == epoch && n > lastGrant && owner == .receiver:
+            lastGrant = n
+            usingBuiltIn = true
+            execute()
+        case .switchToRecorder(let n) where !leader && n == epoch:
+            _ = recorderStarted()
         case .finish(let n) where !leader && n == epoch && owner == .receiver: finish()
         case .result(let id,let result) where leader && id == epoch && owner == .receiver:
             switch result {
@@ -231,26 +248,67 @@ final class DictationCoordinator {
             }
         }
         pending = nil
-        guard sourceOpen, !deferStart(), age < 1.5 else { return }
+        guard !deferStart(), age < 1.5 else { return }
         let choice = direct ? (Optional(here),"智能独立") : Presence.choose(local(),remotePresence,last:last)
         guard let selected = choice.0 else { log(choice.1); return }
+        if !sourceOpen {
+            guard selected == .receiver, direct ? builtInEnabled : peerBuiltIn else {
+                log("请先开启录音豆")
+                return
+            }
+            usingBuiltIn = true
+        }
         epoch &+= 1
         owner = selected
         cooldown = clock()+0.55
-        deadline = clock()+2.2
+        deadline = clock() + (usingBuiltIn ? 5 : 2.2)
         phase = .starting
         log("\(intent.source) → \(selected.title) · \(choice.1)")
         if online && compatible && !direct && selected == .receiver { send(.state(epoch,selected)) }
         if selected == here { execute() }
+        else if usingBuiltIn { send(.grantBuiltIn(epoch)) }
         else if route(.receiver) { send(.grant(epoch)) }
         else { reset("远端音频未就绪") }
     }
 
     private func execute() {
-        guard clock() >= orphanUntil, local().ready, mic() == false, route(here), toggle() else {
-            complete(.failed)
+        guard clock() >= orphanUntil, local().ready, mic() == false else { complete(.failed); return }
+        if usingBuiltIn {
+            let id = epoch
+            frameDeadline = clock() + 2.5
+            guard builtInEnabled, startBuiltIn({ [weak self] in
+                guard let self, self.epoch == id, self.localBuiltIn, self.clock() < self.frameDeadline else { return false }
+                self.frameDeadline = self.clock() + 1.5
+                if !self.ownsTrigger {
+                    guard self.phase == .starting, self.local().ready, self.mic() == false else {
+                        self.complete(.failed)
+                        return false
+                    }
+                    self.trigger()
+                }
+                return self.ownsTrigger && self.localBuiltIn
+            }) else { complete(.failed); return }
             return
         }
+        guard route(here) else { complete(.failed); return }
+        trigger()
+    }
+
+    /// Preserve the existing WeType turn when the recorder starts mid-sentence.
+    func recorderStarted() -> Bool {
+        guard usingBuiltIn, owner == .receiver else { return false }
+        guard phase == .active || phase == .starting else { return true }
+        if localBuiltIn { stopBuiltIn() }
+        usingBuiltIn = false
+        if owner == here && !ownsTrigger { execute() }
+        else if !route(.receiver) { interrupt() }
+        else if owner != here { send(.switchToRecorder(epoch)) }
+        changed()
+        return true
+    }
+
+    private func trigger() {
+        guard toggle() else { complete(.failed); return }
         ownsTrigger = true
         deadline = clock()+1.6
         log("本机触发一次，等待微信麦克风")
@@ -268,6 +326,11 @@ final class DictationCoordinator {
         }
         if leader { decide() }
         guard let owner else { return }
+        if localBuiltIn && (clock() >= frameDeadline || !builtInEnabled ||
+                            phase == .blocked || (phase == .stopping && clock() > deadline)) {
+            interrupt()
+            return
+        }
         if owner == here && ownsTrigger {
             let value = mic()
             if phase == .starting && value == true {
@@ -296,6 +359,8 @@ final class DictationCoordinator {
     }
 
     private func reset(_ message: String) {
+        if localBuiltIn { stopBuiltIn() }
+        usingBuiltIn = false
         let wasLocal = ownsTrigger || leader || owner == here
         ownsTrigger = false
         cancelStart = false

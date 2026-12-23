@@ -15,6 +15,8 @@ final class FollowLink {
     private var connection: NWConnection?
     private var timer: DispatchSourceTimer?
     private var endpoint: NWEndpoint?
+    private(set) var supportsSerialSync = false
+    private(set) var supportsBuiltIn = false
     private(set) var supportsHandoff = false
     private(set) var supportsTurns = false
     private(set) var supportsDictation = false
@@ -78,7 +80,7 @@ final class FollowLink {
         do {
             let server = try NWListener(using: key.parameters())
             listener = server
-            server.service = NWListener.Service(name: key.service, type: Self.serviceType, txtRecord: NWTXTRecord(["dictation": "1", "turn": "2", "handoff": "1"]))
+            server.service = NWListener.Service(name: key.service, type: Self.serviceType, txtRecord: NWTXTRecord(["dictation": "1", "turn": "2", "handoff": "1", "builtin": "1", "serial": "1"]))
             server.stateUpdateHandler = { [weak self, weak server] state in
                 MainActor.assumeIsolated {
                     guard let self, let server, self.listener === server else { return }
@@ -138,10 +140,14 @@ final class FollowLink {
                 }
                 self.endpoint = match?.endpoint
                 if case .bonjour(let txt) = match?.metadata {
+                    self.supportsSerialSync = txt.dictionary["serial"] == "1"
+                    self.supportsBuiltIn = txt.dictionary["builtin"] == "1"
                     self.supportsHandoff = txt.dictionary["handoff"] == "1"
                     self.supportsTurns = txt.dictionary["turn"] == "2"
                     self.supportsDictation = txt.dictionary["dictation"] == "1"
                 } else {
+                    self.supportsSerialSync = false
+                    self.supportsBuiltIn = false
                     self.supportsHandoff = false
                     self.supportsTurns = false
                     self.supportsDictation = false

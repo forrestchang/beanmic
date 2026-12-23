@@ -46,6 +46,8 @@ cat > "$APP/Contents/Info.plist" << EOF
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>录音豆停录时，使用本机内置麦克风进行听写。Use the built-in microphone for dictation when the recorder is off.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>在局域网发现配对的 Mac，让录音豆跟随最近操作的电脑进行语音输入。</string>
     <key>NSBonjourServices</key>

@@ -34,13 +34,16 @@ import Testing
     #expect(mode.update(connected: true, unlocked: true, busy: false, now: 35) == nil)
 }
 
-@Test func directModeUsesOnlyOneRecorder() {
-    let recorder = UUID(), other = UUID()
-    #expect(DirectRecorder.select(known: nil, candidates: []) == nil)
-    #expect(DirectRecorder.select(known: nil, candidates: [recorder]) == nil)
-    #expect(DirectRecorder.select(known: nil, candidates: [other, recorder]) == nil)
-    #expect(DirectRecorder.select(known: recorder, candidates: [other, recorder]) == recorder)
-    #expect(DirectRecorder.select(known: recorder, candidates: [other]) == nil)
+@Test func directModeUsesOnlyOneRecorder() throws {
+    let serial = "0123456789abcdef"
+    let first = try #require(RecorderIdentity(id: UUID(), serial: serial))
+    let changed = try #require(RecorderIdentity(id: UUID(), serial: serial.uppercased()))
+    let other = try #require(RecorderIdentity(id: first.id, serial: "0023456789abcdef"))
+    #expect(first.id != changed.id)
+    #expect(changed.matches(first.serial))
+    #expect(!other.matches(first.serial))
+    #expect(!first.matches(nil))
+    #expect(!first.matches("abcdef"))
 }
 
 @Test func toggleSmartModeWithoutLosingPairing() throws {
@@ -102,24 +105,31 @@ import Testing
     #expect(host.update(connected: false, networkAvailable: true, busy: false, now: 61) == true)
 }
 
-@Test func changedBluetoothIdentifierRequiresAnExplicitCurrentSelection() {
-    let old = UUID(), new = UUID(), other = UUID()
-    var prompts = 0
-    func choose(_ candidates: [UUID], _ approval: UUID?) -> UUID? {
-        DirectRecorder.select(known: old, candidates: candidates) {
-            prompts += 1
-            return approval
-        }
-    }
-    #expect(choose([other, old], other) == old)
-    #expect(choose([], new) == nil)
-    #expect(prompts == 0)
-    #expect(choose([new], nil) == nil)
-    #expect(choose([new], other) == nil)
-    #expect(choose([new, other], nil) == nil)
-    #expect(choose([other, new], new) == new)
-    #expect(choose([new], new) == new)
-    #expect(prompts == 5)
+@Test @MainActor func pickerRequiresAnExplicitCurrentSelection() throws {
+    let a = try #require(RecorderIdentity(id: UUID(), serial: "0123456789abcdef"))
+    let b = try #require(RecorderIdentity(id: UUID(), serial: "1123456789abcdef"))
+    let picker = RecorderPicker(found: [b,a], unavailable: 1)
+    #expect(picker.selection == nil)
+    picker.select(-1)
+    picker.select(2)
+    #expect(picker.selection == nil)
+    picker.select(1)
+    #expect(picker.selection == b)
+    picker.select(0)
+    #expect(picker.selection == a)
+    let single = RecorderPicker(found: [b], unavailable: 0)
+    #expect(single.selection == nil)
+    let missing = RecorderPicker(found: [], unavailable: 2)
+    missing.select(0)
+    #expect(missing.selection == nil)
+}
+
+@Test func onlyDistinctFullSerialNumbersAreOffered() throws {
+    let a = try #require(RecorderIdentity(id: UUID(), serial: "0123456789abcdef"))
+    let duplicate = try #require(RecorderIdentity(id: UUID(), serial: "0123456789ABCDEF"))
+    let b = try #require(RecorderIdentity(id: UUID(), serial: "1123456789abcdef"))
+    #expect(RecorderIdentity.choices([b,a,duplicate]) == [a,b])
+    #expect(RecorderIdentity.choices([]).isEmpty)
 }
 
 @Test func vpnAndContinuityLinksDoNotMaskWiFiLoss() {
@@ -160,4 +170,9 @@ import Testing
     #expect(!host.needsObservation)
     #expect(host.update(connected: false, networkAvailable: false, busy: false, now: 16) == nil)
     #expect(!host.pending)
+}
+
+@Test @MainActor func newlyDiscoveredRecorderCanTakeThirteenSecondsToConnect() {
+    #expect(RecorderProbe.connectionTimeout(cached: false) > 13)
+    #expect(RecorderProbe.connectionTimeout(cached: true) < 8)
 }

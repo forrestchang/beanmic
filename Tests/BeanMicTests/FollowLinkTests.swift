@@ -343,6 +343,30 @@ private final class SampleSink: FollowAudioOutput {
         try await Task.sleep(for:.milliseconds(300))
     }
     host.end()
+    var frame: (() -> Bool)?
+    var stopped = 0
+    g.startBuiltIn = { frame = $0; return true }
+    g.stopBuiltIn = { stopped += 1 }
+    focus = .receiver
+    g.request()
+    h.request()
+    for _ in 0..<80 where frame == nil { try await Task.sleep(for:.milliseconds(25)) }
+    try #require(h.usingBuiltIn && guest.usingBuiltIn && !gMic && !hMic)
+    #expect(host.target == .idle && !guest.receiving)
+    try #require(frame?() == true)
+    for _ in 0..<80 where h.phase != .active { try await Task.sleep(for:.milliseconds(25)) }
+    try #require(gMic && h.phase == .active)
+    host.begin()
+    for _ in 0..<80 where !guest.receiving { try await Task.sleep(for:.milliseconds(25)) }
+    #expect(stopped == 1 && frame?() == false && !guest.usingBuiltIn)
+    #expect(host.target == .remote && guest.receiving && gMic && gPosts + hPosts == 21)
+    let old = b.samples
+    _ = host.deliver([0xf8,0xff,0xfe],pcm:pcm)
+    for _ in 0..<40 where b.samples == old { try await Task.sleep(for:.milliseconds(20)) }
+    #expect(b.samples > old)
+    host.end()
+    for _ in 0..<80 where h.busy || g.busy { try await Task.sleep(for:.milliseconds(25)) }
+    #expect(!gMic && !hMic && gPosts + hPosts == 22)
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["BEANMIC_TEST_BONJOUR"] == "1"))
@@ -364,7 +388,8 @@ private final class SampleSink: FollowAudioOutput {
     let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
     let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
     pcm.frameLength = 960
-    g.request() // An idle recorder still requires the physical button.
+    g.builtInEnabled = false // Users can keep the recorder-only workflow.
+    g.request()
     g.tick()
     #expect(!g.busy && !g.sourceOpen && posts == 0)
     receiver.restoreAudio()
@@ -425,4 +450,94 @@ private final class SampleSink: FollowAudioOutput {
     #expect(changes == [false, true])
     #expect(g.compatible && h.compatible)
     #expect(!h.sourceOpen && !g.busy && !h.busy)
+}
+
+@Test @MainActor func hardwareOffStopsAudioAndNextPhysicalStartStillWorks() throws {
+    let sink = SampleSink()
+    let host = try #require(FollowSession(config: .init(role: .host, key: PairingKey()),
+        audio: sink, readIdle: { 0 }, canTrigger: { true }, preset: .nine))
+    let turns = try #require(host.turns)
+    var mic = false, posts = 0, time = 1.0
+    turns.local = { Presence(idle: 0, click: 0, focus: true, ready: true, listening: mic) }
+    turns.clock = { time }
+    turns.mic = { mic }
+    turns.toggle = { posts += 1; mic.toggle(); return true }
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+    let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+    pcm.frameLength = 960
+    host.begin()
+    turns.tick()
+    try #require(mic && host.target == .local)
+    _ = host.deliver([], pcm: pcm)
+    host.end()
+    turns.tick()
+    #expect(!mic && !turns.busy && !turns.sourceOpen)
+    time += 2
+    turns.request()
+    turns.tick()
+    _ = host.deliver([], pcm: pcm)
+    #expect(posts == 2 && !mic && host.target == .idle)
+    #expect(sink.samples == 960)
+    time += 2
+    host.begin()
+    turns.tick()
+    #expect(posts == 3 && mic && host.target == .local)
+    host.detachBluetooth()
+    turns.tick()
+    #expect(!mic && !turns.sourceOpen && !turns.busy)
+    time += 2
+    turns.request()
+    turns.tick()
+    #expect(!mic && posts == 4)
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["BEANMIC_TEST_BONJOUR"] == "1"))
+@MainActor func serialSyncOverPairedLinkPersistsOfflineAndRefreshesWithoutRestart() async throws {
+    let key = PairingKey()
+    let hostConfig = FollowConfig(role: .host, key: key)
+    let guestConfig = FollowConfig(role: .receiver, key: key, smartStandalone: true)
+    let host = try #require(FollowSession(config: hostConfig, audio: SampleSink()))
+    let guest = try #require(FollowSession(config: guestConfig, audio: SampleSink()))
+    let a = UUID().uuidString, b = UUID().uuidString
+    let left = try #require(UserDefaults(suiteName: a)), right = try #require(UserDefaults(suiteName: b))
+    defer { left.removePersistentDomain(forName: a); right.removePersistentDomain(forName: b) }
+    let first = "0123456789abcdef", second = "fedcba9876543210"
+    left.set(first, forKey: RecorderIdentity.preference)
+    let prefs = RecorderPreferences(config: guestConfig, defaults: right)
+    host.recorderPreferences = RecorderPreferences(config: hostConfig, defaults: left)
+    guest.recorderPreferences = prefs
+    host.start()
+    guest.start()
+    defer { guest.stop(); host.stop() }
+    for _ in 0..<150 where host.peerReceipt != .saved { try await Task.sleep(for: .milliseconds(80)) }
+    try #require(host.peerReceipt == .saved && prefs.selected == first)
+    #expect(prefs.local == nil)
+    guest.sleep()
+    for _ in 0..<80 where host.connected { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(!host.connected && host.peerReceipt == nil)
+    #expect(RecorderPreferences(config: guestConfig, defaults: right).selected == first)
+    left.set(second, forKey: RecorderIdentity.preference)
+    guest.wake()
+    for _ in 0..<150 where host.peerReceipt != .saved { try await Task.sleep(for: .milliseconds(80)) }
+    try #require(host.peerReceipt == .saved && prefs.selected == second)
+    right.set(first, forKey: RecorderIdentity.preference)
+    guest.recorderChanged()
+    for _ in 0..<50 where host.peerReceipt != .localOverride { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(host.peerReceipt == .localOverride && prefs.selected == first)
+    host.recorderPreferences?.forgetLocal()
+    host.recorderChanged()
+    for _ in 0..<50 where host.peerReceipt != .cleared { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(host.peerReceipt == .cleared && prefs.remote == nil && prefs.local == first)
+    prefs.forgetLocal()
+    prefs.setSyncEnabled(false)
+    guest.updateSerialSubscription()
+    for _ in 0..<50 where host.peerReceipt != nil { try await Task.sleep(for: .milliseconds(40)) }
+    left.set(second, forKey: RecorderIdentity.preference)
+    host.recorderChanged()
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(host.peerReceipt == nil && prefs.selected == nil)
+    prefs.setSyncEnabled(true)
+    guest.updateSerialSubscription()
+    for _ in 0..<50 where host.peerReceipt != .saved { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(host.peerReceipt == .saved && prefs.selected == second)
 }

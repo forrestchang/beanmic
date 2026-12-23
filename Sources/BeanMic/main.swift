@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AppKit
+import AVFoundation
 import Foundation
 import ServiceManagement
 
@@ -9,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var controller = BeanController()
     private var permTimer: Timer?
+    private var language = InterfaceLanguage.selected()
+    private var text: (String, String) -> String { language.text }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -17,11 +20,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if controller.follow == nil && !UserDefaults.standard.bool(forKey: "didChooseFollowRole") {
             let prompt = NSAlert()
-            prompt.messageText = "这台 Mac 如何使用录音豆？"
-            prompt.informativeText = "仅本机和主机会通过蓝牙连接录音豆。接收端可启用智能独立模式，在主机离线时通过蓝牙直连。之后可以在菜单栏的「自动跟随」中更改。"
-            prompt.addButton(withTitle: "仅本机")
-            prompt.addButton(withTitle: "设为主机")
-            prompt.addButton(withTitle: "设为接收端")
+            prompt.messageText = text("这台 Mac 如何使用录音豆？", "How will you use the recorder on this Mac?")
+            prompt.informativeText = text("仅本机和主机会通过蓝牙连接录音豆。接收端可启用智能独立模式，在主机离线时通过蓝牙直连。之后可以在菜单栏的「自动跟随」中更改。", "Local and Host connect over Bluetooth. A Receiver can connect directly when the host is offline if Smart Standalone is on. You can change this later under Auto Follow.")
+            prompt.addButton(withTitle: text("仅本机", "Local Only"))
+            prompt.addButton(withTitle: text("设为主机", "Set Up as Host"))
+            prompt.addButton(withTitle: text("设为接收端", "Set Up as Receiver"))
             NSApp.activate(ignoringOtherApps: true)
             let choice = prompt.runModal()
             if choice != .alertFirstButtonReturn {
@@ -32,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 controller = BeanController(config: config)
             }
+            language.save()
             UserDefaults.standard.set(true, forKey: "didChooseFollowRole")
         }
         startController()
@@ -72,7 +76,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let btn = statusItem.button {
             let symbol: String
             let tint: NSColor?
-            if controller.receiverOnly {
+            if controller.follow?.usingBuiltIn == true {
+                symbol = "mic.fill"
+                tint = .systemRed
+            } else if controller.receiverOnly {
                 let active = controller.follow?.receiving == true
                 symbol = active ? "mic.fill" : (controller.follow?.connected == true ? "mic" : "mic.slash")
                 tint = active ? .systemRed : nil
@@ -103,59 +110,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 1. 连接与收音状态（简洁纯文本，无 emoji）
         let statusTitle: String
-        if controller.receiverOnly {
-            statusTitle = controller.follow?.status ?? "等待主机连接"
+        if controller.follow?.usingBuiltIn == true {
+            statusTitle = text("内置麦克风 · ", "Built-in microphone · ") + language.status(controller.follow?.turns?.phase.rawValue ?? "")
+        } else if controller.receiverOnly {
+            statusTitle = controller.follow.map { language.status($0.status) } ?? text("等待主机连接", "Waiting for host")
         } else {
             switch (controller.connectionState, controller.streamPhase) {
             case (_, .streaming) where controller.streamRefusedNote != nil:
-                statusTitle = "实时收音被设备拒绝（0 帧）"
+                statusTitle = text("实时收音被设备拒绝（0 帧）", "Recorder declined live audio")
             case (_, .streaming) where controller.streamStalled:
-                statusTitle = "音频流中断，正在自动恢复…"
+                statusTitle = text("音频流中断，正在自动恢复…", "Audio interrupted. Reconnecting…")
             case (_, .streaming):
                 if let follow = controller.follow {
-                    if follow.handoffPending { statusTitle = follow.status }
+                    if follow.handoffPending { statusTitle = language.status(follow.status) }
                     else if let turns = follow.turns, !follow.direct, follow.connected && !turns.compatible {
-                        statusTitle = "录音豆录音中 · " + turns.peerStatus
+                        statusTitle = text("录音豆录音中 · ", "Recording · ") + language.status(turns.peerStatus)
                     } else {
-                        statusTitle = follow.target == .idle ? "录音豆收音中 · 等待下一次听写" : follow.status
+                        statusTitle = follow.target == .idle ? text("录音豆收音中 · 等待下一次听写", "Recording · Ready for the next sentence") : language.status(follow.status)
                     }
                 } else {
-                    statusTitle = "正在收音 · BlackHole 2ch"
+                    statusTitle = text("正在收音 · BlackHole 2ch", "Streaming to BlackHole 2ch")
                 }
             case (.ready, _):
-                statusTitle = "已连接 · \(controller.deviceName)"
+                statusTitle = text("已连接 · \(controller.deviceName)", "Connected · \(controller.deviceName)")
             case (.connecting, _):
-                statusTitle = "正在连接录音豆…"
+                statusTitle = text("正在连接录音豆…", "Connecting to recorder…")
+            case let (.readingSerial(index, total), _):
+                statusTitle = text("正在读取录音豆序列号", "Reading recorder serial numbers") + " · \(index)/\(total)"
             case (.searching, _):
-                statusTitle = "正在搜索录音豆…"
+                statusTitle = text("正在搜索录音豆…", "Looking for recorder…")
             case let (.failed(msg), _):
-                statusTitle = "连接失败：\(msg.prefix(36))"
+                statusTitle = text("连接失败：\(msg.prefix(36))", "Connection failed · \(language.status(msg).prefix(55))")
             case (.idle, _):
-                statusTitle = controller.follow?.hostReleased == true ? "已让出录音豆 · 等待交还" : "初始化中…"
+                statusTitle = controller.follow?.hostReleased == true ? text("已让出录音豆 · 等待交还", "Bluetooth released · Waiting for handoff") : text("初始化中…", "Starting…")
             }
         }
         let statusEntry = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
         menu.addItem(statusEntry)
+        let recorders = controller.recorders
+        if let serial = controller.pinnedSerial {
+            let origin = recorders.local == nil ? text("已同步主机录音豆", "Synced from Host")
+                : text("本机已确认的录音豆", "Recorder Confirmed on This Mac")
+            let identity = menu.addItem(withTitle: origin + " · SN " + serial, action: nil, keyEquivalent: "")
+            if recorders.local != nil {
+                let submenu = NSMenu()
+                let title = recorders.remote.map { text("改用主机录音豆…", "Use Host Recorder…") + " · SN " + $0 }
+                    ?? text("忘记本机序列号…", "Forget Serial Number on This Mac…")
+                let forget = submenu.addItem(withTitle: title, action: #selector(forgetSerial), keyEquivalent: "")
+                forget.target = self
+                identity.submenu = submenu
+            }
+        }
 
         if let follow = controller.follow, follow.direct {
-            menu.addItem(withTitle: follow.directStatus, action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: language.status(follow.directStatus), action: nil, keyEquivalent: "")
         } else if let follow = controller.follow, !controller.receiverOnly, controller.streamPhase == .idle {
-            menu.addItem(withTitle: follow.status, action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: language.status(follow.status), action: nil, keyEquivalent: "")
         }
 
         // 2. 电量与预计续航（合并为一行）
         if controller.connectionState == .ready, let bat = controller.battery {
             var parts: [String] = []
             if controller.isCharging {
-                parts.append("电量 \(bat)%（充电中）")
+                parts.append(text("电量 \(bat)%（充电中）", "Battery \(bat)% (charging)"))
             } else if let hrs = controller.estimatedRemainingHours {
-                parts.append(String(format: "电量 %d%%（约 %.1f 小时）", bat, hrs))
+                parts.append(String(format: text("电量 %d%%（约 %.1f 小时）", "Battery %d%% (about %.1f hr)"), bat, hrs))
             } else {
-                parts.append("电量 \(bat)%")
+                parts.append(text("电量 \(bat)%", "Battery \(bat)%"))
             }
             if let boxBat = controller.caseBattery {
-                parts.append("充电盒 \(boxBat)%\(controller.caseCharging ? " 充电中" : "")")
+                parts.append(text("充电盒 \(boxBat)%", "Case \(boxBat)%") +
+                    (controller.caseCharging ? text(" 充电中", " (charging)") : ""))
             }
             let batEntry = NSMenuItem(title: parts.joined(separator: " · "), action: nil, keyEquivalent: "")
             batEntry.isEnabled = false
@@ -163,25 +189,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if let authLine = controller.authStatusSummary, controller.connectionState == .ready {
-            let authEntry = NSMenuItem(title: authLine, action: nil, keyEquivalent: "")
+            let authEntry = NSMenuItem(title: language.status(authLine), action: nil, keyEquivalent: "")
             authEntry.isEnabled = false
             menu.addItem(authEntry)
         }
 
         if let refusedLine = controller.streamRefusedNote {
-            let refusedEntry = NSMenuItem(title: refusedLine, action: nil, keyEquivalent: "")
+            let refusedEntry = NSMenuItem(title: language.status(refusedLine), action: nil, keyEquivalent: "")
             refusedEntry.isEnabled = false
             menu.addItem(refusedEntry)
         }
 
         if !controller.audioDeviceReady && !controller.receiverOnly {
-            let audioEntry = NSMenuItem(title: "未检测到虚拟声卡 BlackHole 2ch", action: nil, keyEquivalent: "")
+            let audioEntry = NSMenuItem(title: text("未检测到虚拟声卡 BlackHole 2ch", "BlackHole 2ch not found"), action: nil, keyEquivalent: "")
             audioEntry.isEnabled = false
             menu.addItem(audioEntry)
         }
 
         if controller.shortcutMode != .none && !HotkeyManager.isAccessibilityTrusted {
-            let axEntry = NSMenuItem(title: "授权辅助功能以启用快捷键…", action: #selector(openAccessibility), keyEquivalent: "")
+            let axEntry = NSMenuItem(title: text("授权辅助功能以启用快捷键…", "Allow Accessibility for Shortcuts…"), action: #selector(openAccessibility), keyEquivalent: "")
             axEntry.target = self
             menu.addItem(axEntry)
         }
@@ -194,7 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }()
         let recToggleItem = NSMenuItem(
-            title: isStreaming ? "停止收音" : "开始收音",
+            title: isStreaming ? text("停止收音", "Stop Recording") : text("开始收音", "Start Recording"),
             action: controller.connectionState == .ready ? #selector(toggleRecording) : nil,
             keyEquivalent: ""
         )
@@ -202,28 +228,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !controller.receiverOnly { menu.addItem(recToggleItem) }
 
         let role = controller.follow?.config.role ?? .standalone
-        let label = controller.follow?.direct == true ? "接收端 · 智能独立" : role.label
-        let followItem = NSMenuItem(title: "自动跟随：" + label, action: nil, keyEquivalent: "")
+        let label = controller.follow?.direct == true ? text("接收端 · 智能独立", "Receiver · Smart Standalone") : language.status(role.label)
+        let followItem = NSMenuItem(title: text("自动跟随：", "Auto Follow · ") + label, action: nil, keyEquivalent: "")
         let roles = NSMenu()
         for choice: FollowRole in [.standalone, .host, .receiver] {
-            let item = roles.addItem(withTitle: choice.label, action: #selector(changeRole(_:)), keyEquivalent: "")
+            let item = roles.addItem(withTitle: language.status(choice.label), action: #selector(changeRole(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = choice.rawValue
             item.state = choice == role ? .on : .off
         }
         if role == .receiver {
             roles.addItem(.separator())
-            let smart = roles.addItem(withTitle: "智能独立模式 · 主机离线时蓝牙直连",
+            let smart = roles.addItem(withTitle: text("智能独立模式 · 主机离线时蓝牙直连", "Smart Standalone · Use Bluetooth when host is offline"),
                                       action: #selector(toggleSmartStandalone), keyEquivalent: "")
             smart.target = self
             smart.state = controller.follow?.config.smartStandalone == true ? .on : .off
+            let sync = roles.addItem(withTitle: text("自动同步主机录音豆 SN", "Sync Recorder SN from Host"),
+                                     action: #selector(toggleSerialSync), keyEquivalent: "")
+            sync.target = self
+            sync.state = recorders.syncEnabled ? .on : .off
+            if recorders.syncEnabled && controller.follow?.connected == true && controller.follow?.canSyncSerial == false {
+                roles.addItem(withTitle: text("请将主机升级到支持同步录音豆 SN 的版本", "Update the host to enable recorder serial sync"), action: nil, keyEquivalent: "")
+            }
+            if let turns = controller.follow?.turns {
+                let mic = roles.addItem(withTitle: text("录音豆停录时使用内置麦克风", "Use Built-in Microphone When Recorder Is Off"),
+                                        action: #selector(toggleBuiltIn), keyEquivalent: "")
+                mic.target = self
+                mic.state = turns.builtInEnabled ? .on : .off
+                if turns.builtInEnabled {
+                    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+                    case .authorized: break
+                    case .notDetermined:
+                        roles.addItem(withTitle: text("首次允许麦克风后，请再按一次 ⌥⌘", "Press ⌥⌘ again after allowing microphone access"), action: nil, keyEquivalent: "")
+                    default:
+                        roles.addItem(withTitle: text("请在隐私与安全性 → 麦克风中允许 BeanMic", "Allow BeanMic in Privacy & Security → Microphone"), action: nil, keyEquivalent: "")
+                    }
+                }
+            }
         }
         if role != .standalone {
             roles.addItem(.separator())
             if role == .host {
-                roles.addItem(withTitle: "查看配对码…", action: #selector(showCode), keyEquivalent: "").target = self
+                roles.addItem(withTitle: text("查看配对码…", "Show Pairing Code…"), action: #selector(showCode), keyEquivalent: "").target = self
             }
-            let reset = roles.addItem(withTitle: role == .host ? "更换配对码…" : "重新配对…",
+            let reset = roles.addItem(withTitle: role == .host ? text("更换配对码…", "Replace Pairing Code…") : text("重新配对…", "Pair Again…"),
                                       action: #selector(changeRole(_:)), keyEquivalent: "")
             reset.representedObject = role.rawValue
             reset.target = self
@@ -233,39 +281,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if controller.shortcutMode == .weType {
             let current = InternalTrigger.current
-            let entry = menu.addItem(withTitle: "微信内部键：" + current.title, action: nil, keyEquivalent: "")
+            let entry = menu.addItem(withTitle: text("微信内部键：", "WeType Shortcut · ") + language.status(current.title), action: nil, keyEquivalent: "")
             let choices = NSMenu()
             for key in InternalTrigger.allCases {
-                let item = choices.addItem(withTitle: key.title, action: #selector(selectTrigger(_:)), keyEquivalent: "")
+                let item = choices.addItem(withTitle: language.status(key.title), action: #selector(selectTrigger(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = Int(key.rawValue)
                 item.state = current == key ? .on : .off
             }
             entry.submenu = choices
             let details = NSMenu()
-            let diagnostic = menu.addItem(withTitle: "听写状态 · 左 ⌥ + 左 ⌘", action: nil, keyEquivalent: "")
+            let diagnostic = menu.addItem(withTitle: text("听写状态 · 左 ⌥ + 左 ⌘", "Dictation Status · Left ⌥ + Left ⌘"), action: nil, keyEquivalent: "")
             diagnostic.submenu = details
             var lines = [
-                "角色：" + label,
-                "主机与接收端：" + (controller.follow?.connected == true ? "已连接" : "未连接"),
-                "统一接管：" + (current != .legacy && controller.tapEnabled ? "开启" : "关闭"),
-                "微信麦克风：" + (WeTypeShortcut.isListening.map { $0 ? "使用中" : "空闲" } ?? "状态未知"),
-                "本机录音豆：" + (controller.receiverOnly ? "由主机管理" : isStreaming ? "录音中" : "未开流"),
-                "BlackHole：" + (controller.bridgeReady ? "就绪" : "不可用")
+                text("角色：", "Role · ") + label,
+                text("主机与接收端：", "Host and receiver · ") + (controller.follow?.connected == true ? text("已连接", "Connected") : text("未连接", "Disconnected")),
+                text("统一接管：", "Coordinated shortcut · ") + (current != .legacy && controller.tapEnabled ? text("开启", "On") : text("关闭", "Off")),
+                text("微信麦克风：", "WeType microphone · ") + (WeTypeShortcut.isListening.map { $0 ? text("使用中", "In use") : text("空闲", "Idle") } ?? text("状态未知", "Unknown")),
+                text("本机录音豆：", "Local recorder · ") + (controller.receiverOnly ? text("由主机管理", "Managed by host") : isStreaming ? text("录音中", "Recording") : text("未开流", "No stream")),
+                text("BlackHole：", "BlackHole · ") + (controller.bridgeReady ? text("就绪", "Ready") : text("不可用", "Unavailable"))
             ]
             if let turns = controller.follow?.turns {
-                lines += ["对端：" + turns.peerStatus, "预计目标：" + turns.expected,
-                          "实际目标：" + (turns.owner?.title ?? "无") + " · " + turns.phase.rawValue,
-                          "上次执行：" + (turns.last?.title ?? "无"), turns.lastEvent]
+                lines += [text("对端：", "Peer · ") + language.status(turns.peerStatus), text("预计目标：", "Next target · ") + language.status(turns.expected),
+                          text("实际目标：", "Current target · ") + (turns.owner.map { language.status($0.title) } ?? text("无", "None")) + " · " + language.status(turns.phase.rawValue),
+                          text("上次执行：", "Last target · ") + (turns.last.map { language.status($0.title) } ?? text("无", "None")), language.status(turns.lastEvent)]
+            }
+            if role == .host, let receipt = controller.follow?.peerReceipt {
+                switch receipt {
+                case .saved: lines.append(text("接收端已同步录音豆 SN", "Receiver synced the recorder SN"))
+                case .localOverride: lines.append(text("接收端保留了另一颗本机录音豆", "Receiver kept a different local recorder"))
+                case .cleared: lines.append(text("接收端已清除同步的 SN", "Receiver cleared the synced SN"))
+                }
             }
             for line in lines { details.addItem(withTitle: line, action: nil, keyEquivalent: "") }
         }
 
-        let binding = controller.follow?.turns == nil ? controller.shortcutMode.label : "统一听写"
-        let shortcutItem = NSMenuItem(title: "按钮绑定：\(binding)", action: nil, keyEquivalent: "")
+        let binding = controller.follow?.turns == nil ? language.status(controller.shortcutMode.label) : text("统一听写", "Coordinated dictation")
+        let shortcutItem = NSMenuItem(title: text("按钮绑定：\(binding)", "Recorder Button · \(binding)"), action: nil, keyEquivalent: "")
         let sub = NSMenu()
         for mode in ShortcutMode.allCases {
-            let item = NSMenuItem(title: mode.label, action: #selector(selectShortcut(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: language.status(mode.label), action: #selector(selectShortcut(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = mode.rawValue
             item.state = (mode == controller.shortcutMode) ? .on : .off
@@ -275,45 +330,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(shortcutItem)
 
         if controller.shortcutMode.supportsFnSync {
-            let syncFnItem = NSMenuItem(title: "键盘 fn 同步拉起录音豆", action: #selector(toggleSyncFn), keyEquivalent: "")
+            let syncFnItem = NSMenuItem(title: text("键盘 fn 同步拉起录音豆", "Start Recorder with Fn"), action: #selector(toggleSyncFn), keyEquivalent: "")
             syncFnItem.target = self
             syncFnItem.state = controller.syncKeyboardFn ? .on : .off
             menu.addItem(syncFnItem)
         }
 
-        let autoDelItem = NSMenuItem(title: "结束后清理临时录音", action: #selector(toggleAutoDelete), keyEquivalent: "")
+        let autoDelItem = NSMenuItem(title: text("结束后清理临时录音", "Delete Temporary Recordings After Use"), action: #selector(toggleAutoDelete), keyEquivalent: "")
         autoDelItem.target = self
         autoDelItem.state = controller.autoDeleteTempRecording ? .on : .off
         if !controller.receiverOnly { menu.addItem(autoDelItem) }
 
-        let loginItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        let loginItem = NSMenuItem(title: text("开机自动启动", "Open at Login"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginItem.target = self
         loginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
         menu.addItem(loginItem)
 
+        let languageItem = menu.addItem(withTitle: "Language / 语言", action: nil, keyEquivalent: "")
+        let languages = NSMenu()
+        for choice in InterfaceLanguage.allCases {
+            let item = languages.addItem(withTitle: choice.name, action: #selector(selectLanguage(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.rawValue
+            item.state = choice == language ? .on : .off
+        }
+        languageItem.submenu = languages
+
         menu.addItem(.separator())
 
         if controller.shortcutMode != .none {
-            let testItem = NSMenuItem(title: "测试快捷键（\(controller.shortcutMode.label)）", action: #selector(testShortcut), keyEquivalent: "")
+            let testItem = NSMenuItem(title: text("测试快捷键（\(controller.shortcutMode.label)）", "Test Shortcut (\(language.status(controller.shortcutMode.label)))"), action: #selector(testShortcut), keyEquivalent: "")
             testItem.target = self
             menu.addItem(testItem)
         }
 
-        let reconnectItem = NSMenuItem(title: "重新连接", action: #selector(reconnect), keyEquivalent: "r")
+        let reconnectItem = NSMenuItem(title: text("重新连接", "Reconnect"), action: #selector(reconnect), keyEquivalent: "r")
         reconnectItem.target = self
         if !controller.receiverOnly && controller.follow?.hostReleased != true { menu.addItem(reconnectItem) }
 
-        let logItem = NSMenuItem(title: "查看日志", action: #selector(openLog), keyEquivalent: "l")
+        let logItem = NSMenuItem(title: text("查看日志", "Show Log"), action: #selector(openLog), keyEquivalent: "l")
         logItem.target = self
         menu.addItem(logItem)
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出 BeanMic", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: text("退出 BeanMic", "Quit BeanMic"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    @objc private func selectLanguage(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String,
+              let chosen = InterfaceLanguage(rawValue: raw), chosen != language else { return }
+        language = chosen
+        chosen.save()
+        refreshUI()
     }
 
     @objc private func showCode() {
@@ -324,6 +397,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do { try config.save(); return true }
         catch { NSAlert(error: error).runModal(); return false }
     }
+
+    @objc private func forgetSerial() {
+        guard canChangeRole() else { return }
+        let alert = NSAlert()
+        let remote = controller.recorders.remote
+        if let remote {
+            alert.messageText = text("忘记本机选择，改用主机的录音豆？", "Forget the local choice and use the host recorder?")
+            alert.informativeText = "SN " + remote
+            alert.addButton(withTitle: text("改用主机录音豆", "Use Host Recorder")).keyEquivalent = ""
+        } else {
+            alert.messageText = text("忘记本机确认的序列号？", "Forget the confirmed serial number?")
+            alert.informativeText = text("下次蓝牙连接需要重新核对序列号。保留双机配对和录音。", "Verify the serial number again on the next Bluetooth connection. Mac pairing and recordings are preserved.")
+            alert.addButton(withTitle: text("忘记", "Forget")).keyEquivalent = ""
+        }
+        alert.addButton(withTitle: text("取消", "Cancel"))
+        if alert.runModal() == .alertFirstButtonReturn, remote == controller.recorders.remote {
+            controller.forgetRecorderIdentity()
+        }
+    }
+
+    @objc private func toggleSerialSync() {
+        guard canChangeRole() else { return }
+        controller.toggleSerialSync()
+    }
+
+    @objc private func toggleBuiltIn() { controller.follow?.toggleBuiltIn() }
 
     @objc private func toggleSmartStandalone() {
         guard var config = controller.follow?.config, config.role == .receiver else { return }
@@ -342,7 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func canChangeRole() -> Bool {
         guard controller.busy else { return true }
         let alert = NSAlert()
-        alert.messageText = "请先结束本次收音，再更改自动跟随设置。"
+        alert.messageText = text("请先结束本次收音，再更改自动跟随设置。", "Stop recording before changing Auto Follow settings.")
         alert.runModal()
         return false
     }
@@ -352,6 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         permTimer?.invalidate()
         permTimer = nil
         controller.stop()
+        if controller.follow?.config.key != config.key || config.role != .receiver { controller.recorders.clearRemote() }
         controller = BeanController(config: config)
         startController()
     }
@@ -360,10 +460,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let n = sender.representedObject as? Int, let key = InternalTrigger(rawValue: UInt8(n)),
               key != InternalTrigger.current, canChangeRole(), WeTypeShortcut.isListening == false else { return }
         let alert = NSAlert()
-        alert.messageText = "微信输入法已设置为「" + key.title + "」？"
-        alert.informativeText = "请先在微信输入法的语音输入设置中录入同一组左侧按键。统一接管时两台 Mac 必须用不同的内部键。兼容模式需恢复左 ⌥ + 左 ⌘。"
-        alert.addButton(withTitle: "已设置，切换")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = text("微信输入法已设置为「" + key.title + "」？",
+                                 "Is WeType set to " + language.status(key.title) + "?")
+        alert.informativeText = text("请先在微信输入法的语音输入设置中录入同一组左侧按键。统一接管时两台 Mac 必须用不同的内部键。兼容模式需恢复左 ⌥ + 左 ⌘。", "Set the same left-side keys in WeType voice settings first. Coordinated dictation requires a different WeType shortcut on each Mac. For compatibility mode, use Left ⌥ + Left ⌘.")
+        alert.addButton(withTitle: text("已设置，切换", "Confirm and Switch"))
+        alert.addButton(withTitle: text("取消", "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn, canChangeRole() else { return }
         UserDefaults.standard.set(n, forKey: InternalTrigger.preference)
         controller.stop()

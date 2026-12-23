@@ -69,6 +69,7 @@ enum FollowPacket: Equatable {
     case start, stop
     case dictation(Bool) // receiver WeType state, only to an advertising host
     case opus(Data)
+    case serialSubscription(Bool), serialUpdate(String?), serialReceipt(SerialReceipt)
 
     static let maxPayload = 1276
 
@@ -82,6 +83,9 @@ enum FollowPacket: Equatable {
         case .stop: body = Data([4])
         case .dictation(let active): body = Data([6, active ? 1 : 0])
         case .opus(let bytes): body = Data([5]) + bytes
+        case .serialSubscription(let enabled): body = Data([7, enabled ? 1 : 0])
+        case .serialUpdate(let serial): body = Data([8]) + Data((serial ?? "").utf8)
+        case .serialReceipt(let receipt): body = Data([9, receipt.rawValue])
         }
         return withUnsafeBytes(of: UInt16(body.count).bigEndian) { Data($0) } + body
     }
@@ -91,6 +95,15 @@ enum FollowPacket: Equatable {
         case (.receiver, 1, 1): self = .heartbeat
         case (.host, 2, 5): self = .activity(payload.dropFirst().reduce(UInt32(0)) { ($0 << 8) | UInt32($1) })
         case (.host, 6, 2) where payload.last! <= 1: self = .dictation(payload.last == 1)
+        case (.host, 7, 2) where payload.last! <= 1: self = .serialSubscription(payload.last == 1)
+        case (.receiver, 8, 1): self = .serialUpdate(nil)
+        case (.receiver, 8, 17):
+            guard let serial = String(data: payload.dropFirst(), encoding: .ascii),
+                  let valid = RecorderIdentity.normalized(serial) else { return nil }
+            self = .serialUpdate(valid)
+        case (.host, 9, 2):
+            guard let receipt = SerialReceipt(rawValue: payload.last!) else { return nil }
+            self = .serialReceipt(receipt)
         case (.receiver, 3, 1): self = .start
         case (.receiver, 4, 1): self = .stop
         case (.receiver, 5, 2...Self.maxPayload): self = .opus(Data(payload.dropFirst()))
