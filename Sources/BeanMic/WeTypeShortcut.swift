@@ -31,10 +31,14 @@ struct WeTypeShortcut {
         _ = post()
     }
 
+    mutating func observeListening(_ active: Bool) {
+        startedHere = active
+    }
+
     private static let bundleID = "com.tencent.inputmethod.wetype"
 
     // 只查询微信输入法是否正在使用麦克风，不读取它的音频或文本。
-    private static var isListening: Bool? {
+    static var isListening: Bool? {
         guard #available(macOS 14.2, *) else { return nil }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
         guard !apps.isEmpty else { return false }
@@ -76,11 +80,28 @@ struct WeTypeShortcut {
 
     @discardableResult
     static func send() -> Bool {
+        postChord(base: CGEventSource.flagsState(.combinedSessionState))
+    }
+
+    // A swallowed keyDown never updates the combined session state. WeType
+    // can have swallowed the preceding Cmd release there too. Use the flags
+    // from the actual plain key, retaining Caps Lock but no key-specific bits.
+    static func commitBase(for flags: CGEventFlags) -> CGEventFlags? {
+        guard flags.intersection([.maskAlternate, .maskCommand, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty
+            else { return nil }
+        return flags.intersection(.maskAlphaShift)
+    }
+
+    static func commit(plainKeyFlags: CGEventFlags) -> Bool {
+        guard let base = commitBase(for: plainKeyFlags) else { return false }
+        return postChord(base: base)
+    }
+
+    private static func postChord(base: CGEventFlags) -> Bool {
         guard HotkeyManager.isAccessibilityTrusted else {
             Log.write("微信快捷键需要在系统设置中授权 BeanMic 辅助功能")
             return false
         }
-        let base = CGEventSource.flagsState(.combinedSessionState)
         guard base.intersection([.maskAlternate, .maskCommand, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty,
               let source = CGEventSource(stateID: .hidSystemState) else {
             Log.write("已有修饰键按下或无法创建事件源，跳过微信快捷键")

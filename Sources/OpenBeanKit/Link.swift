@@ -44,6 +44,7 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var assembler = FrameAssembler()
     /// 完整连上（通知已打开）之后才为 true；连接过程中失败/超时导致的断开不算「掉线」
     private var established = false
+    private var retired = false
 
     private var poweredOn: CheckedContinuation<Void, Error>?
     private var connecting: CheckedContinuation<Void, Error>?
@@ -112,6 +113,7 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     public func waitPoweredOn() async throws {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             q.async {
+                guard !self.retired else { c.resume(throwing: CancellationError()); return }
                 if self.central.state == .poweredOn { c.resume(); return }
                 self.poweredOn = c
                 // 偶发：系统蓝牙服务十几秒才回报状态
@@ -146,7 +148,11 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     /// 扫描 `seconds` 秒。`all` 为 true 时也返回不像 D3200 的有名设备，便于排查。
     /// `services`：只扫这些服务（iOS 在后台必须这样，`nil` 在后台什么都收不到）；Mac 不传
     public func scan(seconds: Double, all: Bool = false, services: [CBUUID]? = nil) async -> [Discovered] {
-        q.sync { found = [:]; central.scanForPeripherals(withServices: services, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]) }
+        q.sync {
+            found = [:]
+            guard !retired else { return }
+            central.scanForPeripherals(withServices: services, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        }
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
         return q.sync {
             central.stopScan()
@@ -197,6 +203,7 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         nonisolated(unsafe) let scanServices = scanServices
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             q.async {
+                guard !self.retired else { c.resume(throwing: CancellationError()); return }
                 self.peripheral = p
                 self.writeChar = nil
                 self.assembler = FrameAssembler()
@@ -438,6 +445,23 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         q.sync {
             guard let p = peripheral else { return }
             for sv in p.services ?? [] { for ch in sv.characteristics ?? [] where ch.uuid == UUIDs.notify { p.setNotifyValue(on, for: ch) } }
+        }
+    }
+
+    /// Permanently retire this manager on a handoff, including scans and pending
+    /// connects. A later owner creates a new Link with separate delegate state.
+    public func retire() {
+        q.sync {
+            retired = true
+            established = false
+            onDisconnect = nil
+            onEvent = nil
+            onPacket = nil
+            if central.isScanning { central.stopScan() }
+            if let p = peripheral { central.cancelPeripheralConnection(p) }
+            poweredOn?.resume(throwing: CancellationError())
+            poweredOn = nil
+            finishConnect(.failure(CancellationError()))
         }
     }
 

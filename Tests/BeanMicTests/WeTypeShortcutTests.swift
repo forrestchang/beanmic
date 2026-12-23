@@ -51,3 +51,93 @@ import IOKit.hidsystem
     denied.finish()
     #expect(count == 2)
 }
+
+@Test func swallowOnlyFirstOrdinaryKeyAndItsRepeats() {
+    var keys = DictationGesture()
+    func press(_ key: Int, flags: CGEventFlags = [], active: Bool = true, repeated: Bool = false) -> DictationGesture.Action {
+        keys.handle(.keyDown, key: CGKeyCode(key), flags: flags, repeatKey: repeated,
+                    listening: active, preferRemote: { false })
+    }
+    #expect(press(kVK_ANSI_A, active: false) == .pass)
+    #expect(press(kVK_ANSI_A, flags: .maskCommand) == .pass)
+    #expect(press(kVK_ANSI_A, repeated: true) == .pass)
+    for code in [kVK_Return, kVK_Escape, kVK_Tab, kVK_Delete, kVK_LeftArrow, kVK_F1] {
+        #expect(press(code) == .pass)
+    }
+    #expect(press(kVK_Space) == .commit)
+    #expect(press(kVK_Space, repeated: true) == .suppress)
+    #expect(press(kVK_ANSI_B) == .pass)
+    keys.ended()
+    #expect(press(kVK_Space, active: false, repeated: true) == .suppress)
+    #expect(keys.handle(.keyUp, key: CGKeyCode(kVK_Space), flags: [], repeatKey: false,
+                        listening: false, preferRemote: { false }) == .suppress)
+    #expect(press(kVK_ANSI_B) == .commit)
+}
+
+@Test func universalControlChordIsRoutedOnceAndShortcutsArePreserved() {
+    for remote in [false, true] {
+        var keys = DictationGesture()
+        func step(_ key: Int, _ flags: CGEventFlags, _ type: CGEventType = .flagsChanged) -> DictationGesture.Action {
+            keys.handle(type, key: CGKeyCode(key), flags: flags, repeatKey: false,
+                        listening: false, preferRemote: { remote })
+        }
+        #expect(step(kVK_Command, .maskCommand) == .pass)
+        #expect(step(kVK_Option, [.maskCommand, .maskAlternate]) == (remote ? .suppress : .pass))
+        #expect(step(kVK_Option, .maskCommand) == .pass)
+        #expect(step(kVK_Command, []) == (remote ? .remote : .local))
+        #expect(step(kVK_Option, .maskAlternate) == .pass)
+        _ = step(kVK_Command, [.maskCommand, .maskAlternate])
+        #expect(step(kVK_ANSI_I, [.maskCommand, .maskAlternate], .keyDown) == .pass)
+        #expect(step(kVK_Command, .maskAlternate) == .pass)
+        #expect(step(kVK_Option, []) == .pass)
+        #expect(step(kVK_RightOption, .maskAlternate) == .pass)
+        #expect(step(kVK_Command, [.maskCommand, .maskAlternate]) == .pass)
+        #expect(step(kVK_Command, .maskAlternate) == .pass)
+        #expect(step(kVK_RightOption, []) == .pass)
+    }
+}
+
+@Test func spaceCommitUsesKeyEventEvenWithStaleSessionCommand() throws {
+    let staleSession: CGEventFlags = [.maskCommand, CGEventFlags(rawValue: UInt64(NX_DEVICELCMDKEYMASK))]
+    let spaceFlags: CGEventFlags = [.maskNonCoalesced, .maskAlphaShift]
+    #expect(WeTypeShortcut.commitBase(for: staleSession) == nil)
+    var keys = DictationGesture()
+    let action = keys.handle(.keyDown, key: CGKeyCode(kVK_Space), flags: spaceFlags,
+                             repeatKey: false, listening: true, preferRemote: { false })
+    #expect(action == .commit)
+    let base = try #require(WeTypeShortcut.commitBase(for: spaceFlags))
+    #expect(base == .maskAlphaShift)
+    let source = try #require(CGEventSource(stateID: .privateState))
+    let events = WeTypeShortcut.events(source: source, base: base)
+    #expect(events.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [58, 55, 55, 58])
+    #expect(events.last?.flags == .maskAlphaShift)
+    for flag: CGEventFlags in [.maskCommand, .maskControl, .maskShift, .maskAlternate, .maskSecondaryFn] {
+        #expect(WeTypeShortcut.commitBase(for: flag) == nil)
+    }
+}
+
+@Test func weTypeMicCanOpenBeforeOrAfterKeyRelease() {
+    var start = DictationStart()
+    #expect(start.observe(true, now: 2) == false)
+    start.shortcut(now: 2.2)
+    #expect(start.observe(true, now: 2.3) == true)
+    #expect(start.observe(true, now: 2.4) == nil)
+    #expect(start.observe(false, now: 4) == false)
+    start.shortcut(now: 5)
+    #expect(start.observe(false, now: 5.1) == nil)
+    #expect(start.observe(true, now: 5.2) == true)
+    #expect(start.observe(true, now: 5.3) == nil)
+}
+
+@Test func lateReleaseCannotClaimUnrelatedListening() {
+    var start = DictationStart()
+    _ = start.observe(true, now: 1)
+    start.shortcut(now: 4)
+    #expect(start.observe(true, now: 4.1) == nil)
+    _ = start.observe(false, now: 5)
+    start.shortcut(now: 6)
+    #expect(start.observe(true, now: 8) == false)
+    start.shortcut(now: 8.1)
+    #expect(start.observe(false, now: 8.2) == false)
+    #expect(start.observe(true, now: 8.3) == false)
+}

@@ -7,7 +7,7 @@ import ServiceManagement
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private let controller = BeanController()
+    private var controller = BeanController()
     private var permTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -15,6 +15,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.write("=== BeanMic 启动 ===")
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if controller.follow == nil && !UserDefaults.standard.bool(forKey: "didChooseFollowRole") {
+            let prompt = NSAlert()
+            prompt.messageText = "这台 Mac 如何使用录音豆？"
+            prompt.informativeText = "仅本机和主机会通过蓝牙连接录音豆。接收端可启用智能独立模式，在主机离线时通过蓝牙直连。之后可以在菜单栏的「自动跟随」中更改。"
+            prompt.addButton(withTitle: "仅本机")
+            prompt.addButton(withTitle: "设为主机")
+            prompt.addButton(withTitle: "设为接收端")
+            NSApp.activate(ignoringOtherApps: true)
+            let choice = prompt.runModal()
+            if choice != .alertFirstButtonReturn {
+                let role: FollowRole = choice == .alertSecondButtonReturn ? .host : .receiver
+                guard let config = FollowSetup.configure(role), persist(config) else {
+                    NSApp.terminate(nil)
+                    return
+                }
+                controller = BeanController(config: config)
+            }
+            UserDefaults.standard.set(true, forKey: "didChooseFollowRole")
+        }
+        startController()
+    }
+
+    private func startController() {
         controller.onChange = { [weak self] in self?.refreshUI() }
 
         refreshUI()
@@ -49,19 +72,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let btn = statusItem.button {
             let symbol: String
             let tint: NSColor?
-            switch (controller.connectionState, controller.streamPhase) {
-            case (_, .streaming) where controller.streamStalled:
-                symbol = "mic.fill"
-                tint = .systemOrange
-            case (_, .streaming):
-                symbol = "mic.fill"
-                tint = .systemRed
-            case (.ready, _):
-                symbol = "mic"
-                tint = nil
-            default:
-                symbol = "mic.slash"
-                tint = nil
+            if controller.receiverOnly {
+                let active = controller.follow?.receiving == true
+                symbol = active ? "mic.fill" : (controller.follow?.connected == true ? "mic" : "mic.slash")
+                tint = active ? .systemRed : nil
+            } else {
+                switch (controller.connectionState, controller.streamPhase) {
+                case (_, .streaming) where controller.streamStalled:
+                    symbol = "mic.fill"
+                    tint = .systemOrange
+                case (_, .streaming):
+                    symbol = "mic.fill"
+                    tint = .systemRed
+                case (.ready, _):
+                    symbol = "mic"
+                    tint = nil
+                default:
+                    symbol = "mic.slash"
+                    tint = nil
+                }
             }
             let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "BeanMic")
             img?.isTemplate = (tint == nil)
@@ -74,27 +103,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 1. 连接与收音状态（简洁纯文本，无 emoji）
         let statusTitle: String
-        switch (controller.connectionState, controller.streamPhase) {
-        case (_, .streaming) where controller.streamRefusedNote != nil:
-            statusTitle = "实时收音被设备拒绝（0 帧）"
-        case (_, .streaming) where controller.streamStalled:
-            statusTitle = "音频流中断，正在自动恢复…"
-        case (_, .streaming):
-            statusTitle = "正在收音 · BlackHole 2ch"
-        case (.ready, _):
-            statusTitle = "已连接 · \(controller.deviceName)"
-        case (.connecting, _):
-            statusTitle = "正在连接录音豆…"
-        case (.searching, _):
-            statusTitle = "正在搜索录音豆…"
-        case let (.failed(msg), _):
-            statusTitle = "连接失败：\(msg.prefix(36))"
-        case (.idle, _):
-            statusTitle = "初始化中…"
+        if controller.receiverOnly {
+            statusTitle = controller.follow?.status ?? "等待主机连接"
+        } else {
+            switch (controller.connectionState, controller.streamPhase) {
+            case (_, .streaming) where controller.streamRefusedNote != nil:
+                statusTitle = "实时收音被设备拒绝（0 帧）"
+            case (_, .streaming) where controller.streamStalled:
+                statusTitle = "音频流中断，正在自动恢复…"
+            case (_, .streaming):
+                if let follow = controller.follow {
+                    statusTitle = follow.target == .idle ? "录音豆收音中 · 等待下一次听写" : follow.status
+                } else {
+                    statusTitle = "正在收音 · BlackHole 2ch"
+                }
+            case (.ready, _):
+                statusTitle = "已连接 · \(controller.deviceName)"
+            case (.connecting, _):
+                statusTitle = "正在连接录音豆…"
+            case (.searching, _):
+                statusTitle = "正在搜索录音豆…"
+            case let (.failed(msg), _):
+                statusTitle = "连接失败：\(msg.prefix(36))"
+            case (.idle, _):
+                statusTitle = "初始化中…"
+            }
         }
         let statusEntry = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
         menu.addItem(statusEntry)
+
+        if let follow = controller.follow, follow.direct {
+            menu.addItem(withTitle: follow.directStatus, action: nil, keyEquivalent: "")
+        } else if let follow = controller.follow, !controller.receiverOnly, controller.streamPhase == .idle {
+            menu.addItem(withTitle: follow.status, action: nil, keyEquivalent: "")
+        }
 
         // 2. 电量与预计续航（合并为一行）
         if controller.connectionState == .ready, let bat = controller.battery {
@@ -126,7 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(refusedEntry)
         }
 
-        if !controller.audioDeviceReady {
+        if !controller.audioDeviceReady && !controller.receiverOnly {
             let audioEntry = NSMenuItem(title: "未检测到虚拟声卡 BlackHole 2ch", action: nil, keyEquivalent: "")
             audioEntry.isEnabled = false
             menu.addItem(audioEntry)
@@ -151,7 +194,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: ""
         )
         recToggleItem.target = self
-        menu.addItem(recToggleItem)
+        if !controller.receiverOnly { menu.addItem(recToggleItem) }
+
+        let role = controller.follow?.config.role ?? .standalone
+        let label = controller.follow?.direct == true ? "接收端 · 智能独立" : role.label
+        let followItem = NSMenuItem(title: "自动跟随：" + label, action: nil, keyEquivalent: "")
+        let roles = NSMenu()
+        for choice: FollowRole in [.standalone, .host, .receiver] {
+            let item = roles.addItem(withTitle: choice.label, action: #selector(changeRole(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.rawValue
+            item.state = choice == role ? .on : .off
+        }
+        if role == .receiver {
+            roles.addItem(.separator())
+            let smart = roles.addItem(withTitle: "智能独立模式 · 主机离线时蓝牙直连",
+                                      action: #selector(toggleSmartStandalone), keyEquivalent: "")
+            smart.target = self
+            smart.state = controller.follow?.config.smartStandalone == true ? .on : .off
+        }
+        if role != .standalone {
+            roles.addItem(.separator())
+            if role == .host {
+                roles.addItem(withTitle: "查看配对码…", action: #selector(showCode), keyEquivalent: "").target = self
+            }
+            let reset = roles.addItem(withTitle: role == .host ? "更换配对码…" : "重新配对…",
+                                      action: #selector(changeRole(_:)), keyEquivalent: "")
+            reset.representedObject = role.rawValue
+            reset.target = self
+        }
+        followItem.submenu = roles
+        menu.addItem(followItem)
 
         let shortcutItem = NSMenuItem(title: "按钮绑定：\(controller.shortcutMode.label)", action: nil, keyEquivalent: "")
         let sub = NSMenu()
@@ -162,7 +235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.state = (mode == controller.shortcutMode) ? .on : .off
             sub.addItem(item)
         }
-        shortcutItem.submenu = sub
+        if controller.follow == nil { shortcutItem.submenu = sub }
         menu.addItem(shortcutItem)
 
         if controller.shortcutMode.supportsFnSync {
@@ -175,7 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let autoDelItem = NSMenuItem(title: "结束后清理临时录音", action: #selector(toggleAutoDelete), keyEquivalent: "")
         autoDelItem.target = self
         autoDelItem.state = controller.autoDeleteTempRecording ? .on : .off
-        menu.addItem(autoDelItem)
+        if !controller.receiverOnly { menu.addItem(autoDelItem) }
 
         let loginItem = NSMenuItem(title: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginItem.target = self
@@ -192,7 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let reconnectItem = NSMenuItem(title: "重新连接", action: #selector(reconnect), keyEquivalent: "r")
         reconnectItem.target = self
-        menu.addItem(reconnectItem)
+        if !controller.receiverOnly { menu.addItem(reconnectItem) }
 
         let logItem = NSMenuItem(title: "查看日志", action: #selector(openLog), keyEquivalent: "l")
         logItem.target = self
@@ -205,6 +278,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    @objc private func showCode() {
+        if let key = controller.follow?.config.key { FollowSetup.show(key) }
+    }
+
+    private func persist(_ config: FollowConfig) -> Bool {
+        do { try config.save(); return true }
+        catch { NSAlert(error: error).runModal(); return false }
+    }
+
+    @objc private func toggleSmartStandalone() {
+        guard var config = controller.follow?.config, config.role == .receiver else { return }
+        config.smartStandalone.toggle()
+        applyRole(config)
+    }
+
+    @objc private func changeRole(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let role = FollowRole(rawValue: raw),
+              sender.state != .on else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        guard canChangeRole(), let config = FollowSetup.configure(role) else { return }
+        applyRole(config)
+    }
+
+    private func canChangeRole() -> Bool {
+        guard controller.busy else { return true }
+        let alert = NSAlert()
+        alert.messageText = "请先结束本次收音，再更改自动跟随设置。"
+        alert.runModal()
+        return false
+    }
+
+    private func applyRole(_ config: FollowConfig) {
+        guard canChangeRole(), persist(config) else { return }
+        permTimer?.invalidate()
+        permTimer = nil
+        controller.stop()
+        controller = BeanController(config: config)
+        startController()
     }
 
     @objc private func toggleRecording() {
