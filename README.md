@@ -54,6 +54,12 @@ open ~/Applications/BeanMic.app
    - **Recommended**: Keep button binding set to **Mic Only** and use your normal keyboard hotkey (`fn`, etc.) in your voice input app for instant zero-latency dictation.
    - **Optional**: If you want the recorder's button to trigger a macOS shortcut (`fn`, `⌥ Space`, `⌃ Space`), select it in the menu bar and grant **Accessibility** permission.
 
+### Menu bar icons
+
+![Ready, recording, interrupted, disconnected, and low battery while ready or recording](docs/menu-bar.png)
+
+From left to right, the first four icons show **ready**, **recording**, **audio interrupted**, and **disconnected**. The last two show how the battery badge appears when the recorder or case is below 20% and isn’t charging. Hover over the icon to see which one needs charging and its remaining charge.
+
 ### WeType (微信输入法)
 
 1. In WeType's voice input settings, set **Start Voice Input** (启动语音输入) to **Left Option + Left Command** and select `BlackHole 2ch`. Enable global shortcuts if you want to start dictation while another input method is selected.
