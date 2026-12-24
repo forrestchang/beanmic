@@ -1,3 +1,5 @@
+<img align="right" src="docs/app-icon.png" width="88" alt="BeanMic" />
+
 # BeanMic
 
 **Use your Anker soundcore Work (D3200 / Feishu AI Recording Bean) as a real-time macOS external microphone — works even in MacBook clamshell mode.**

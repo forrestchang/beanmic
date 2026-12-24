@@ -1,3 +1,5 @@
+<img align="right" src="docs/app-icon.png" width="88" alt="BeanMic" />
+
 # BeanMic
 
 **把安克 AI 录音豆（soundcore Work / D3200，含国内飞书版）变成 Mac 实时外置麦克风——MacBook 合盖也能用。**
