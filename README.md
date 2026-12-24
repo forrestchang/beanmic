@@ -1,3 +1,5 @@
+<img align="right" src="docs/app-icon.png" width="88" alt="BeanMic" />
+
 # BeanMic
 
 **Use your Anker soundcore Work (D3200 / Feishu AI Recording Bean) as a real-time macOS external microphone — works even in MacBook clamshell mode.**
@@ -51,6 +53,12 @@ open ~/Applications/BeanMic.app
 3. Press the button on your soundcore Work (or click **Start Recording** in the BeanMic menu bar).
    - **Recommended**: Keep button binding set to **Mic Only** and use your normal keyboard hotkey (`fn`, etc.) in your voice input app for instant zero-latency dictation.
    - **Optional**: If you want the recorder's button to trigger a macOS shortcut (`fn`, `⌥ Space`, `⌃ Space`), select it in the menu bar and grant **Accessibility** permission.
+
+### Menu bar icons
+
+![Ready, recording, interrupted, disconnected, and low battery while ready or recording](docs/menu-bar.png)
+
+From left to right, the first four icons show **ready**, **recording**, **audio interrupted**, and **disconnected**. The last two show how the battery badge appears when the recorder or case is below 20% and isn’t charging. Hover over the icon to see which one needs charging and its remaining charge.
 
 ### WeType (微信输入法)
 

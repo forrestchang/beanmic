@@ -14,8 +14,9 @@ echo "==> Packaging $APP..."
 pkill -x BeanMic 2>/dev/null || true
 sleep 0.3
 
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/.build/release/BeanMic" "$APP/Contents/MacOS/BeanMic"
+cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -28,6 +29,8 @@ cat > "$APP/Contents/Info.plist" << EOF
     <string>BeanMic</string>
     <key>CFBundleExecutable</key>
     <string>BeanMic</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>

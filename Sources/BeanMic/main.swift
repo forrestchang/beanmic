@@ -47,27 +47,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshUI() {
         if let btn = statusItem.button {
-            let symbol: String
-            let tint: NSColor?
+            let icon: RecorderIcon
             switch (controller.connectionState, controller.streamPhase) {
-            case (_, .streaming) where controller.streamStalled:
-                symbol = "mic.fill"
-                tint = .systemOrange
-            case (_, .streaming):
-                symbol = "mic.fill"
-                tint = .systemRed
-            case (.ready, _):
-                symbol = "mic"
-                tint = nil
-            default:
-                symbol = "mic.slash"
-                tint = nil
+            case (_, .streaming): icon = controller.streamStalled ? .interrupted : .active
+            case (.ready, _): icon = .ready
+            default: icon = .disconnected
             }
-            let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "BeanMic")
-            img?.isTemplate = (tint == nil)
-            btn.image = img
-            btn.title = ""
-            btn.contentTintColor = tint
+            let hint = controller.connectionState == .ready ? RecorderIcon.batteryHint(
+                recorder: controller.battery, recorderCharging: controller.isCharging,
+                chargingCase: controller.caseBattery, caseCharging: controller.caseCharging
+            ) : nil
+            statusItem.length = hint == nil ? NSStatusItem.squareLength : NSStatusItem.variableLength
+            btn.image = icon.image(batteryHint: hint)
+            btn.imagePosition = .imageOnly
+            btn.toolTip = hint
         }
 
         let menu = NSMenu()
