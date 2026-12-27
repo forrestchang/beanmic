@@ -113,6 +113,8 @@ final class BeanController {
     private var batteryPollTask: Task<Void, Never>?
     private var recoveringStream = false
     private var streamRefusedCode: UInt8?
+    private var lastAudioTotals = AudioRingBuffer.Totals()
+    private var lastAudioStatsAt: Date?
     private(set) var streamStalled: Bool = false { didSet { onChange?() } }
 
     private let lastDeviceURL = Log.dir.appendingPathComponent("last-device.txt")
@@ -526,6 +528,8 @@ final class BeanController {
         }
 
         audio.clearBuffer()
+        lastAudioTotals = .init()
+        lastAudioStatsAt = Date()
         frameCount = 0
         sessionMaxPeak = 0
         firstFrameTOC = nil
@@ -546,10 +550,10 @@ final class BeanController {
                         self?.handleRealtimeStreamRefused(fileId: fileId, code: code)
                     }
                 },
-                onFrame: { [weak self] _, frame in
+                onFrame: { [weak self] seq, frame in
                     let toc = frame.first
                     guard let pcm = decBox.decode(frame) else { return }
-                    let peak = audioRef.feed(pcm, gain: 2.0)
+                    let peak = audioRef.feed(pcm, gain: 2.0, sequence: seq)
                     let now = Date()
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -661,6 +665,14 @@ final class BeanController {
     private func checkStreamHealth() async {
         guard case let .streaming(fileId, byKeyboard) = streamPhase, !recoveringStream else { return }
 
+        // 0. 每 30 秒记一行缓冲统计（欠载、补静音、追赶跳过、蓝牙到达间隔）
+        if let since = lastAudioStatsAt, Date().timeIntervalSince(since) >= 30 {
+            let snap = audio.audioStats(resetWindow: true)
+            Log.write("音频缓冲（近 30 秒）：" + snap.summary(since: lastAudioTotals, extremes: snap.window))
+            lastAudioTotals = snap.totals
+            lastAudioStatsAt = Date()
+        }
+
         // 1. 确保 BlackHole 输出引擎未暂停且未被输入法 ducking 静音
         if !audio.isRunning {
             Log.write("看门狗：检测到音频引擎暂停，自动重启 → BlackHole 2ch")
@@ -730,11 +742,18 @@ final class BeanController {
         let duration = sessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0
         let provenNew = notifiedFileIds.contains(fileId)
         streamPhase = .stopping
+        audio.drain()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // 给最后几百毫秒的尾音留足缓冲送进 BlackHole，避免吞掉最后一个字
+            // 抖动缓冲里可能还有几百毫秒没播：先等可能晚到的最后几帧，再等缓冲放空（最多再等 1.2 秒），
+            // 最后留 100 ms 让声卡把最后一块送出去，避免吞掉最后一个字
             try? await Task.sleep(nanoseconds: 380_000_000)
+            let drainDeadline = Date().addingTimeInterval(1.2)
+            while self.audio.bufferedMs > 1, Date() < drainDeadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
 
             guard self.streamPhase == .stopping, self.session === s else { return }
             if self.shortcutMode == .weType {
@@ -750,7 +769,8 @@ final class BeanController {
 
             let frames = self.frameCount
             let maxPeak = self.sessionMaxPeak
-            let pulled = self.audio.consumePulledCount()
+            let audioStats = self.audio.audioStats()
+            let pulled = audioStats.totals.pulled
             let toc = self.firstFrameTOC ?? 0
             self.stream?.stop()
             self.stream = nil
@@ -758,6 +778,8 @@ final class BeanController {
             self.streamPhase = .idle
             Log.write(String(format: "本次收音结束：fileId=%u，时长=%.1fs，总帧数=%d，TOC=0x%02X，峰值=%.4f，已送出样本=%d，engineRunning=%@",
                              fileId, duration, frames, toc, maxPeak, pulled, self.audio.isRunning ? "true" : "false"))
+            Log.write("本次音频缓冲合计：" + audioStats.summary(extremes: audioStats.session))
+            self.lastAudioStatsAt = nil
 
             // 自动清理本次产生的临时语音输入录音（只删明确属于本次新建的短录音）
             if self.autoDeleteTempRecording && provenNew {
