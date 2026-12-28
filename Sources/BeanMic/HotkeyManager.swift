@@ -2,14 +2,16 @@
 
 import ApplicationServices
 import Carbon
+import CoreGraphics
 import Foundation
 
 enum ShortcutMode: String, CaseIterable {
+    case none = "none"
     case fn = "fn"
     case weType = "wetype_left_option_command"
     case optionSpace = "option_space"
     case controlSpace = "control_space"
-    case none = "none"
+    case custom = "custom"
 
     var supportsFnSync: Bool { self != .none && self != .weType }
 
@@ -19,6 +21,7 @@ enum ShortcutMode: String, CaseIterable {
         case .weType: return "左 ⌥ + 左 ⌘（微信输入法）"
         case .optionSpace: return "⌥ Space"
         case .controlSpace: return "⌃ Space"
+        case .custom: return "自定义快捷键…"
         case .none: return "仅麦克风（不触发快捷键）"
         }
     }
@@ -43,7 +46,7 @@ final class HotkeyManager {
         _ = AXIsProcessTrustedWithOptions(opts)
     }
 
-    func trigger(_ mode: ShortcutMode) {
+    func trigger(_ mode: ShortcutMode, custom: CustomShortcut?) {
         guard mode != .none else { return }
         guard Self.isAccessibilityTrusted else {
             Log.write("未授予辅助功能权限，无法发送快捷键 \(mode.rawValue)")
@@ -52,53 +55,60 @@ final class HotkeyManager {
 
         switch mode {
         case .fn:
-            sendFnTap()
+            sendModifierTap(CGKeyCode(kVK_Function), flags: .maskSecondaryFn)
         case .weType:
             WeTypeShortcut.send()
         case .optionSpace:
             sendCombo(keyCode: CGKeyCode(kVK_Space), flags: .maskAlternate)
         case .controlSpace:
             sendCombo(keyCode: CGKeyCode(kVK_Space), flags: .maskControl)
+        case .custom:
+            if let custom { sendCustomTap(custom) }
         case .none:
             break
         }
     }
 
-    private func sendFnTap() {
-        let srcDown = CGEventSource(stateID: .hidSystemState)
-        if let down = CGEvent(keyboardEventSource: srcDown, virtualKey: CGKeyCode(kVK_Function), keyDown: true) {
-            down.type = .flagsChanged
-            down.flags = .maskSecondaryFn
-            down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-            down.post(tap: .cghidEventTap)
-        }
+    private func postKey(_ code: CGKeyCode, down: Bool, flags: CGEventFlags, modifier: Bool = false) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+        if modifier { event.type = .flagsChanged }
+        event.flags = flags
+        event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func sendModifierTap(_ code: CGKeyCode, flags: CGEventFlags) {
+        postKey(code, down: true, flags: flags, modifier: true)
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.02) {
-            let srcUp = CGEventSource(stateID: .hidSystemState)
-            if let up = CGEvent(keyboardEventSource: srcUp, virtualKey: CGKeyCode(kVK_Function), keyDown: false) {
-                up.type = .flagsChanged
-                up.flags = []
-                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-                up.post(tap: .cghidEventTap)
-            }
-            Log.write("已触发快捷键：fn")
+            self.postKey(code, down: false, flags: [], modifier: true)
+            if code == kVK_Function { Log.write("已触发快捷键：fn") }
         }
     }
 
-    private func sendCombo(keyCode: CGKeyCode, flags: CGEventFlags) {
-        let src = CGEventSource(stateID: .hidSystemState)
-        if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true) {
-            down.flags = flags
-            down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-            down.post(tap: .cghidEventTap)
-        }
+    private func sendCombo(keyCode: CGKeyCode, flags: CGEventFlags, modifier: CGKeyCode? = nil) {
+        postKey(keyCode, down: true, flags: flags)
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.05) {
-            let srcUp = CGEventSource(stateID: .hidSystemState)
-            if let up = CGEvent(keyboardEventSource: srcUp, virtualKey: keyCode, keyDown: false) {
-                up.flags = flags
-                up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticTag)
-                up.post(tap: .cghidEventTap)
+            self.postKey(keyCode, down: false, flags: flags)
+            if let modifier {
+                self.postKey(modifier, down: false, flags: [], modifier: true)
             }
             Log.write("已触发组合快捷键：keyCode=\(keyCode)")
+        }
+    }
+
+    private func sendCustomTap(_ shortcut: CustomShortcut) {
+        let flags = shortcut.cgFlags
+        if shortcut.isModifierOnly {
+            sendModifierTap(shortcut.keyCode, flags: flags)
+        } else if let modifier = CustomShortcut.primaryModifierKeyCode(for: flags) {
+            // 先按修饰键，再点按主键，最后释放修饰键（包括 Fn）。
+            postKey(modifier, down: true, flags: flags, modifier: true)
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.02) {
+                self.sendCombo(keyCode: shortcut.keyCode, flags: flags, modifier: modifier)
+            }
+        } else {
+            sendCombo(keyCode: shortcut.keyCode, flags: flags)
         }
     }
 
